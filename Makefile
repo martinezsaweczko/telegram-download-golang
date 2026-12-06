@@ -1,0 +1,113 @@
+# Makefile for building and managing the Go application
+# Set LDFlags for versioning and build information
+VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
+BUILD_TIME := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
+APP_NAME := go-api-template
+LDFLAGS := -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X main.appName=$(APP_NAME)
+
+# golangci-lint version used when the binary is not installed.
+GOLANGCI_LINT_VERSION ?= v2.15.0
+
+# goreleaser version used when the binary is not installed.
+# Keep in line with the goreleaser-action version in .github/workflows/release.yml.
+GORELEASER_VERSION ?= v2.18.3
+
+# govulncheck version used when the binary is not installed.
+# Keep in line with GOVULNCHECK_VERSION in .github/workflows/ci.yml.
+GOVULNCHECK_VERSION ?= v1.9.0
+
+# Set FORCE=1 to overwrite existing signing keys with `make keys`.
+FORCE ?= 0
+
+.PHONY: all build run test test-init check fmt lint release-check vulncheck swagger docker-build clean clean-swagger keys clean-keys
+
+all: check test build
+
+## build: compile the application into build/main (never touches keys or docs)
+build:
+	go build -ldflags "$(LDFLAGS)" -o build/main ./cmd/api
+
+## run: build and run the application
+run: build
+	./build/main
+
+## test: run the test suite with the race detector
+test:
+	go test -race -count=1 ./...
+
+## test-init: test scripts/init.sh in throwaway copies of the repository
+test-init:
+	bash scripts/init_test.sh
+
+## check: non-mutating checks (formatting, vet, module tidiness)
+check:
+	@unformatted="$$(gofmt -l .)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "The following files are not gofmt-formatted:"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
+	go vet ./...
+	go mod tidy -diff
+
+## fmt: format the code and tidy modules (mutating)
+fmt:
+	gofmt -w .
+	go mod tidy
+
+## lint: run golangci-lint (the installed binary, or the pinned version via go run)
+lint:
+	@if command -v golangci-lint >/dev/null 2>&1; then \
+		golangci-lint run ./...; \
+	else \
+		go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run ./...; \
+	fi
+
+## release-check: validate .goreleaser.yaml (the installed binary, or the pinned version via go run)
+release-check:
+	@if command -v goreleaser >/dev/null 2>&1; then \
+		goreleaser check; \
+	else \
+		go run github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION) check; \
+	fi
+
+## vulncheck: scan dependencies for known vulnerabilities (the installed binary, or the pinned version via go run)
+vulncheck:
+	@if command -v govulncheck >/dev/null 2>&1; then \
+		govulncheck ./...; \
+	else \
+		go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...; \
+	fi
+
+## swagger: regenerate the OpenAPI docs in docs/
+swagger:
+	swag init -g cmd/api/main.go -o docs
+
+## docker-build: build the container image tagged $(APP_NAME):$(VERSION)
+docker-build:
+	docker build --build-arg VERSION=$(VERSION) --build-arg BUILD_TIME=$(BUILD_TIME) -t $(APP_NAME):$(VERSION) .
+
+## clean: remove build artifacts
+clean:
+	rm -rf build
+
+## clean-swagger: remove generated OpenAPI docs
+clean-swagger:
+	rm -rf docs
+
+## keys: generate the RSA key pair for JWT signing if missing (FORCE=1 to overwrite)
+keys:
+	@if [ -f keys/private.pem ] && [ -f keys/public.pem ] && [ "$(FORCE)" != "1" ]; then \
+		echo "Keys already exist in keys/ (use FORCE=1 to regenerate)"; \
+	else \
+		mkdir -p keys && \
+		echo "Generating RSA private key..." && \
+		openssl genrsa -out keys/private.pem 2048 && \
+		echo "Generating RSA public key..." && \
+		openssl rsa -in keys/private.pem -pubout -out keys/public.pem && \
+		echo "Keys generated successfully in keys/ directory"; \
+	fi
+
+## clean-keys: delete the JWT signing keys
+clean-keys:
+	rm -rf keys
