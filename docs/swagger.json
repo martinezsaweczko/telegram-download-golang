@@ -75,6 +75,260 @@
                 }
             }
         },
+        "/telegram/login/code": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "Asks Telegram to send a login code to the configured account. The phone number comes from the server configuration only. The request returns at once with the new state (code_requested); poll GET /telegram/status until it becomes code_sent or failed. At most one code per code interval; a Telegram flood wait blocks requests until it ends (see retry_after_seconds).",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "telegram"
+                ],
+                "summary": "Request a Telegram login code",
+                "responses": {
+                    "202": {
+                        "description": "Accepted",
+                        "schema": {
+                            "$ref": "#/definitions/model.TelegramStatus"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "409": {
+                        "description": "A login step is in progress, already authorized, or the account is frozen",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "429": {
+                        "description": "Too soon or over an hourly or daily cap: see the Retry-After header",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    }
+                }
+            }
+        },
+        "/telegram/login/code/submit": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "Submits the code Telegram sent. Returns at once with state signing_in; poll GET /telegram/status for the outcome: authorized, password_required (2FA), code_sent again after a wrong code (see last_error and attempts_left) or failed. Too many wrong codes, or an expired code, require a new code request.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "telegram"
+                ],
+                "summary": "Submit the Telegram login code",
+                "parameters": [
+                    {
+                        "description": "Login code",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/model.TelegramCodeRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "202": {
+                        "description": "Accepted",
+                        "schema": {
+                            "$ref": "#/definitions/model.TelegramStatus"
+                        }
+                    },
+                    "400": {
+                        "description": "Malformed body or code",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "409": {
+                        "description": "No code is pending",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "413": {
+                        "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "429": {
+                        "description": "Daily cap of wrong guesses reached: see the Retry-After header",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    }
+                }
+            }
+        },
+        "/telegram/login/password": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "Submits the account's 2FA password when the state is password_required. Returns at once with state checking_password; poll GET /telegram/status for the outcome. The password is used once and never stored or logged.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "telegram"
+                ],
+                "summary": "Submit the Telegram 2FA password",
+                "parameters": [
+                    {
+                        "description": "2FA password",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/model.TelegramPasswordRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "202": {
+                        "description": "Accepted",
+                        "schema": {
+                            "$ref": "#/definitions/model.TelegramStatus"
+                        }
+                    },
+                    "400": {
+                        "description": "Malformed body or password",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "409": {
+                        "description": "No password is expected",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "413": {
+                        "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "429": {
+                        "description": "Daily cap of wrong guesses reached: see the Retry-After header",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    }
+                }
+            }
+        },
+        "/telegram/status": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "Returns the login state, the failure reason, the connection state, whether the account is frozen, the wait before a new code may be requested, and the authorized user's ID and username. It never returns the phone number, a code, the code hash or a password.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "telegram"
+                ],
+                "summary": "Get the Telegram status",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/model.TelegramStatus"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    }
+                }
+            }
+        },
         "/token": {
             "post": {
                 "description": "Mint a JWT for the given subject without authentication. Development only: the route is registered only when the -jwt-dev-token-endpoint flag is enabled and must never be enabled in production.",
@@ -202,6 +456,135 @@
             "properties": {
                 "status": {
                     "type": "string"
+                }
+            }
+        },
+        "model.TelegramCodeRequest": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "description": "Code is the login code: 4 to 8 digits.",
+                    "type": "string",
+                    "example": "12345"
+                }
+            }
+        },
+        "model.TelegramPasswordRequest": {
+            "type": "object",
+            "properties": {
+                "password": {
+                    "description": "Password is the 2FA password, 1 to 256 characters, not trimmed.",
+                    "type": "string",
+                    "example": "correct horse battery staple"
+                }
+            }
+        },
+        "model.TelegramStatus": {
+            "type": "object",
+            "properties": {
+                "attempts_left": {
+                    "description": "AttemptsLeft is the number of wrong codes or passwords still accepted\nbefore a new code must be requested.",
+                    "type": "integer",
+                    "example": 5
+                },
+                "code_delivery": {
+                    "description": "CodeDelivery is where Telegram sent the pending code.",
+                    "type": "string",
+                    "enum": [
+                        "app",
+                        "sms",
+                        "call",
+                        "email",
+                        "other"
+                    ]
+                },
+                "connection_state": {
+                    "description": "ConnectionState is the state of the connection to Telegram.",
+                    "type": "string",
+                    "enum": [
+                        "unknown",
+                        "connecting",
+                        "connected",
+                        "disconnected"
+                    ],
+                    "example": "connected"
+                },
+                "expires_at": {
+                    "description": "ExpiresAt is when the pending code, or the 2FA step, expires (UTC).",
+                    "type": "string"
+                },
+                "failure_reason": {
+                    "description": "FailureReason says why the last attempt failed (state failed only).",
+                    "type": "string",
+                    "enum": [
+                        "invalid_phone",
+                        "phone_banned",
+                        "sign_up_required",
+                        "code_expired",
+                        "too_many_attempts",
+                        "flood_wait",
+                        "auth_lost",
+                        "timeout",
+                        "telegram_error",
+                        "internal_error"
+                    ]
+                },
+                "flood_wait_seconds": {
+                    "description": "FloodWaitSeconds is how long the client still waits out a Telegram\nflood wait before retrying a request.",
+                    "type": "integer"
+                },
+                "frozen": {
+                    "description": "Frozen is true once Telegram reported the account as frozen.",
+                    "type": "boolean"
+                },
+                "last_error": {
+                    "description": "LastError is the last wrong code or password of the current attempt.",
+                    "type": "string",
+                    "enum": [
+                        "invalid_code",
+                        "invalid_password"
+                    ]
+                },
+                "login_state": {
+                    "description": "LoginState is the state of the login state machine.",
+                    "type": "string",
+                    "enum": [
+                        "unauthorized",
+                        "code_requested",
+                        "code_sent",
+                        "signing_in",
+                        "password_required",
+                        "checking_password",
+                        "authorized",
+                        "failed"
+                    ],
+                    "example": "code_sent"
+                },
+                "retry_after_seconds": {
+                    "description": "RetryAfterSeconds is how long until a new code may be requested,\nbecause of the code interval or a Telegram flood wait.",
+                    "type": "integer",
+                    "example": 60
+                },
+                "user": {
+                    "description": "User is the authorized account (state authorized only).",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/model.TelegramUser"
+                        }
+                    ]
+                }
+            }
+        },
+        "model.TelegramUser": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer",
+                    "example": 123456789
+                },
+                "username": {
+                    "type": "string",
+                    "example": "owner"
                 }
             }
         },

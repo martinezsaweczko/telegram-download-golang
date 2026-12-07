@@ -54,6 +54,12 @@ func main() {
 // environment and returns the process exit code, so deferred cleanups run
 // before main exits.
 func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io.Writer) int {
+	return runWith(context.Background(), args, lookupEnv, stdout, stderr, productionDeps())
+}
+
+// runWith is run with replaceable database, lock and Telegram wiring.
+// Cancelling parent, like SIGINT or SIGTERM, starts a graceful shutdown.
+func runWith(parent context.Context, args []string, lookupEnv func(string) (string, bool), stdout, stderr io.Writer, d deps) int {
 	cfg, err := config.Load(args, lookupEnv)
 	if errors.Is(err, flag.ErrHelp) {
 		config.Usage(stdout)
@@ -77,17 +83,15 @@ func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io
 	))
 
 	// Only the DSN's host, port and database are ever logged.
-	var dsn mysqlrepo.DSNSummary
-	if cfg.MySQL.Enabled() {
-		if dsn, err = mysqlrepo.SummarizeDSN(cfg.MySQL.DSN.Reveal()); err != nil {
-			_, _ = fmt.Fprintf(stderr, "Configuration error: %v\n", err)
-			return 1
-		}
+	dsn, err := mysqlrepo.SummarizeDSN(cfg.MySQL.DSN.Reveal())
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "Configuration error: %v\n", err)
+		return 1
 	}
 
 	log.Info("Build info", "version", version, "build_time", buildTime, "app_name", appName)
+	// The phone number and api_hash are never logged.
 	log.Info("Configuration loaded",
-		"mysql_enabled", cfg.MySQL.Enabled(),
 		"mysql_host", dsn.Host,
 		"mysql_port", dsn.Port,
 		"mysql_database", dsn.Database,
@@ -96,6 +100,14 @@ func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io
 		"mysql_allow_insecure_transport", cfg.MySQL.AllowInsecureTransport,
 		"mysql_lock_check_interval", cfg.MySQL.LockCheckInterval,
 		"mysql_lock_check_timeout", cfg.MySQL.LockCheckTimeout,
+		"telegram_api_id", cfg.Telegram.APIID,
+		// A prefix only: a key derived from the phone number can be
+		// brute-forced back to it.
+		"telegram_account_key_prefix", accountKeyPrefix(cfg.Telegram.AccountKey),
+		"telegram_start_timeout", cfg.Telegram.StartTimeout,
+		"telegram_login_code_expiry", cfg.Telegram.LoginCodeExpiry,
+		"telegram_login_code_interval", cfg.Telegram.LoginCodeInterval,
+		"telegram_login_max_attempts", cfg.Telegram.LoginMaxAttempts,
 		"address", cfg.Server.Address,
 		"port", cfg.Server.Port,
 		"shutdown_timeout", cfg.Server.ShutdownTimeout,
@@ -113,12 +125,13 @@ func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io
 	}
 
 	// SIGINT and SIGTERM cancel ctx, which starts a graceful shutdown.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	// One deadline for the whole shutdown, fixed when the signal arrives
-	// (or when Run returns on its own). After App.Run has stopped HTTP, the
-	// steps below run newest first, each with only the time that remains.
+	// (or when Run returns on its own). App.Run stops HTTP, the Telegram
+	// client and the instance lock under it; then the steps below (MySQL,
+	// telemetry) run newest first, each with only the time that remains.
 	deadline := newShutdownDeadline(cfg.Server.ShutdownTimeout, time.Now)
 	deadline.watch(ctx)
 	var shutdown shutdownSequence
@@ -131,16 +144,13 @@ func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io
 	}
 	shutdown.add("telemetry", otelShutdown)
 
-	if cfg.MySQL.Enabled() {
-		db, err := openMySQL(ctx, cfg, log)
-		if err != nil {
-			log.Error("MySQL startup error", "error", err)
-			return 1
-		}
-		// Milestone 3 registers the instance lock's release after this, so
-		// it runs before the pool closes.
-		shutdown.add("mysql", func(ctx context.Context) error { return closeMySQL(ctx, db) })
+	db, err := d.openMySQL(ctx, cfg, log)
+	if err != nil {
+		log.Error("MySQL startup error", "error", err)
+		return 1
 	}
+	// App.Run releases the instance lock before this step closes the pool.
+	shutdown.add("mysql", func(ctx context.Context) error { return closeMySQL(ctx, db) })
 
 	// Leave Host empty so Swagger UI targets the host serving the page,
 	// instead of the bind address (0.0.0.0 is not reachable from a browser).
@@ -166,8 +176,24 @@ func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io
 			BuildTime: buildTime,
 			AppName:   appName,
 		}).
-		WithBasePath(basePath)
+		WithBasePath(basePath).
+		WithShutdownDeadline(deadline.start).
+		WithInstanceLock(func(ctx context.Context) (app.InstanceLock, error) {
+			return d.acquireLock(ctx, db, cfg, dsn.Database, log)
+		}).
+		WithTelegram(func(lock app.InstanceLock) (app.TelegramClient, error) {
+			return d.newTelegram(db, cfg, log, observabilityInst.MeterProvider, lock)
+		})
 
+	if d.started != nil {
+		go func() {
+			select {
+			case <-application.Started():
+				d.started()
+			case <-ctx.Done():
+			}
+		}()
+	}
 	if err := application.Run(ctx); err != nil {
 		log.Error("Application error", "error", err)
 		return 1

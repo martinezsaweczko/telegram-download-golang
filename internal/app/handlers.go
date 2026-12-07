@@ -70,6 +70,13 @@ func (app *App) initHandlers() error {
 		return fmt.Errorf("failed to initialize JWT service: %w", err)
 	}
 
+	// The Telegram login and status endpoints drive the login service.
+	app.handlers.telegramHandler = (&handlers.TelegramHandlerConfig{
+		Log:      app.log,
+		Login:    app.login,
+		BasePath: app.basePath,
+	}).NewTelegramHandler()
+
 	// Initialize the token handler only when the development token endpoint is enabled
 	if app.config.JWT.DevTokenEndpoint {
 		app.handlers.tokenHandler = (&handlers.TokenHandlerConfig{
@@ -138,6 +145,8 @@ func (app *App) registerRoutes() error {
 
 	// Protected routes add the authorization middleware on top of the global chain
 	app.handlers.dummyBusinessLogicHandler.RegisterRoutes(app.server, authorizationMiddleware)
+	// A token gives access to the Telegram account: every route needs it.
+	app.handlers.telegramHandler.RegisterRoutes(app.server, authorizationMiddleware)
 
 	app.handlers.swaggerHandler.RegisterRoutes(app.server, httpSwagger.WrapHandler)
 	return nil

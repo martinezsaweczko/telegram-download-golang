@@ -5,7 +5,7 @@ Thanks for helping improve this service. This guide gets you from clone to pull 
 ## Quick path
 
 1. Generate the JWT signing keys: `make keys`
-2. Run the API: `make run` (listens on `0.0.0.0:8080`)
+2. Run the API: `make run` (listens on `0.0.0.0:8080`; needs MySQL, a session key and Telegram credentials, see `.env.example`)
 3. Before opening a pull request: `make check lint test`
 
 ## Prerequisites

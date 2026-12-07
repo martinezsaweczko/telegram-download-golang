@@ -44,6 +44,30 @@ func writeKeys(t *testing.T) map[string]string {
 	}
 }
 
+// requiredEnv returns an environment with fresh JWT keys and every setting
+// the service requires: MySQL, the session key and the Telegram credentials.
+// Tests override entries with withEnv and remove them with without.
+func requiredEnv(t *testing.T) map[string]string {
+	t.Helper()
+	_, sessionKey := newSessionKey(t)
+	return withEnv(writeKeys(t), map[string]string{
+		"APP_MYSQL_DSN":         testDSN,
+		"APP_SESSION_KEY":       sessionKey,
+		"APP_TELEGRAM_API_ID":   "12345",
+		"APP_TELEGRAM_API_HASH": testAPIHash,
+		"APP_TELEGRAM_PHONE":    testPhone,
+	})
+}
+
+// without returns a copy of env without the given keys.
+func without(env map[string]string, keys ...string) map[string]string {
+	out := withEnv(env, nil)
+	for _, k := range keys {
+		delete(out, k)
+	}
+	return out
+}
+
 func getenvFrom(env map[string]string) func(string) (string, bool) {
 	return func(k string) (string, bool) {
 		v, ok := env[k]
@@ -63,7 +87,7 @@ func withEnv(base map[string]string, extra map[string]string) map[string]string 
 }
 
 func TestLoadDefaults(t *testing.T) {
-	cfg, err := config.Load(nil, getenvFrom(writeKeys(t)))
+	cfg, err := config.Load(nil, getenvFrom(requiredEnv(t)))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -102,7 +126,7 @@ func TestLoadDefaults(t *testing.T) {
 }
 
 func TestLoadFromEnvironment(t *testing.T) {
-	env := withEnv(writeKeys(t), map[string]string{
+	env := withEnv(requiredEnv(t), map[string]string{
 		"APP_ADDRESS":                "127.0.0.1",
 		"APP_PORT":                   "9090",
 		"APP_SHUTDOWN_TIMEOUT":       "10s",
@@ -149,7 +173,7 @@ func TestLoadFromEnvironment(t *testing.T) {
 }
 
 func TestLoadHonoursSetButEmptyEnvironment(t *testing.T) {
-	keys := writeKeys(t)
+	keys := requiredEnv(t)
 
 	t.Run("set but empty overrides the default", func(t *testing.T) {
 		cfg, err := config.Load(nil, getenvFrom(withEnv(keys, map[string]string{"APP_METRICS_PATH": ""})))
@@ -170,7 +194,7 @@ func TestLoadHonoursSetButEmptyEnvironment(t *testing.T) {
 }
 
 func TestLoadFlagOverridesEnvironment(t *testing.T) {
-	env := withEnv(writeKeys(t), map[string]string{"APP_PORT": "9090", "APP_LOG_LEVEL": "debug"})
+	env := withEnv(requiredEnv(t), map[string]string{"APP_PORT": "9090", "APP_LOG_LEVEL": "debug"})
 
 	cfg, err := config.Load([]string{"-port", "7070"}, getenvFrom(env))
 	if err != nil {
@@ -185,7 +209,7 @@ func TestLoadFlagOverridesEnvironment(t *testing.T) {
 }
 
 func TestLoadRejectsInvalidConfiguration(t *testing.T) {
-	keys := writeKeys(t)
+	keys := requiredEnv(t)
 	tests := []struct {
 		name    string
 		args    []string

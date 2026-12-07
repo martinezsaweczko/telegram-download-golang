@@ -2,16 +2,20 @@
 
 A Go service that downloads PDFs and other files from Telegram channels, signed in as the owner's regular Telegram account. REST calls start download jobs, and subscribed channels are watched for new posts.
 
-> **Status:** scaffolded from [go-api-template](https://github.com/martinezsaweczko/go-api-template). The Telegram, MySQL and storage features are being built; the endpoints below are the template's. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
+> **Status:** Telegram login and the client lifecycle work; downloads, channels and storage are being built. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
 
 [![CI](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go version](https://img.shields.io/github/go-mod/go-version/martinezsaweczko/telegram-download-golang)](go.mod)
 
+## Features
+
+- Telegram user login (code, 2FA password) through authenticated endpoints, with the session stored encrypted in MySQL. The phone number comes from configuration only.
+- A MySQL lock keeps a single instance per account: a second instance refuses to start, and an instance that loses the lock, at any point, stops its Telegram client at once, stops writing the session, and exits.
+
 ## Planned
 
-- Telegram user login (code, 2FA password) through authenticated endpoints, with the session stored encrypted in MySQL.
 - Backfill jobs per channel and live downloads of new posts, filtered by file type.
 - Files written atomically to a CephFS mount, deduplicated and resumable.
 - Content-protected channels are skipped, as Telegram requires.
@@ -28,11 +32,13 @@ Use the Go version from [`go.mod`](go.mod) and `.go-version` (1.27.4). If your v
    make keys
    ```
 
-2. Run the API:
+2. Provide MySQL 8.4, a session encryption key and your Telegram credentials. Copy [`.env.example`](.env.example) to `.env` (never committed), fill it in, and load it in a subshell:
 
    ```bash
-   make run
+   ( set -a; . ./.env; set +a; make run )
    ```
+
+   Use your own `api_id` and `api_hash` from <https://my.telegram.org>.
 
 3. Check it:
 
@@ -43,20 +49,29 @@ Use the Go version from [`go.mod`](go.mod) and `.go-version` (1.27.4). If your v
 
    Swagger UI is at <http://localhost:8080/swagger/index.html>.
 
-### Try the protected endpoint
+### Log in to Telegram
 
-The token endpoint is off by default. Enable it locally only (needs [`jq`](https://jqlang.org/)):
+Every Telegram endpoint needs a Bearer JWT. For a local run, enable the development token endpoint (needs [`jq`](https://jqlang.org/)); a token controls the Telegram account through this API, so never enable that endpoint outside local development.
 
 ```bash
 make build
-./build/main -jwt-dev-token-endpoint &
-sleep 1   # wait for the server to listen
+( set -a; . ./.env; set +a; ./build/main -jwt-dev-token-endpoint ) &
+sleep 2   # wait for the server to listen
 TOKEN=$(curl -s -X POST localhost:8080/api/v1/token -d '{"subject":"dev"}' | jq -r .token)
-curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/dummyBusinessLogic
-kill %1   # stop the background server
+AUTH="Authorization: Bearer $TOKEN"
+
+curl -s -H "$AUTH" localhost:8080/api/v1/telegram/status          # login_state: unauthorized
+curl -s -H "$AUTH" -X POST localhost:8080/api/v1/telegram/login/code
+curl -s -H "$AUTH" localhost:8080/api/v1/telegram/status          # poll until code_sent
+curl -s -H "$AUTH" -X POST localhost:8080/api/v1/telegram/login/code/submit -d '{"code":"12345"}'
+curl -s -H "$AUTH" localhost:8080/api/v1/telegram/status          # authorized, or password_required
+curl -s -H "$AUTH" -X POST localhost:8080/api/v1/telegram/login/password -d '{"password":"..."}'
+kill %1
 ```
 
-Once Telegram login exists, a token controls the Telegram account through this API: never enable the token endpoint outside local development.
+The login steps return `202 Accepted` at once and run in the background, so a Telegram flood wait never holds a request open; poll the status. The session survives restarts: a service with an authorized session starts as `authorized`.
+
+**Login states:** `unauthorized` → `code_requested` → `code_sent` → `signing_in` → `authorized`, or `password_required` → `checking_password` → `authorized`. A wrong code or password returns to the previous step (see `last_error` and `attempts_left`). After too many wrong attempts, when the code expires, or on a Telegram error the state is `failed` with a `failure_reason`; request a new code to start again. A new code is accepted at most once per `-telegram-login-code-interval`, within the hourly and daily caps, while the daily cap of wrong guesses is not reached, and never before a Telegram flood wait ends (`retry_after_seconds`). No code is requested while Telegram reports the account as frozen. If the session cannot be checked at startup (network, flood wait), the service still starts as `unauthorized` and keeps checking in the background. The service never creates accounts: a phone number without one ends in `failed` / `sign_up_required`.
 
 ## Repository settings to enable
 
@@ -94,7 +109,7 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-jwt-audience` | `APP_JWT_AUDIENCE` | empty | Audience set on and required from tokens (empty disables the check) |
 | `-jwt-token-ttl` | `APP_JWT_TOKEN_TTL` | `1h0m0s` | Lifetime of issued tokens |
 | `-jwt-dev-token-endpoint` | `APP_JWT_DEV_TOKEN_ENDPOINT` | `false` | Enable the unauthenticated `POST /api/v1/token` (development only) |
-| `-mysql-dsn` | `APP_MYSQL_DSN` | empty | **Secret.** MySQL DSN, e.g. `user:pass@tcp(host:3306)/db`. Empty disables MySQL |
+| `-mysql-dsn` | `APP_MYSQL_DSN` | empty | **Secret, required.** MySQL DSN, e.g. `user:pass@tcp(host:3306)/db` |
 | `-mysql-dsn-file` | `APP_MYSQL_DSN_FILE` | empty | File holding the DSN (set only one of the DSN and the file) |
 | `-mysql-max-open-conns` | `APP_MYSQL_MAX_OPEN_CONNS` | `10` | Maximum open connections (at least 2: the instance lock holds one) |
 | `-mysql-max-idle-conns` | `APP_MYSQL_MAX_IDLE_CONNS` | `5` | Maximum idle connections |
@@ -105,12 +120,26 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-mysql-allow-insecure-transport` | `APP_MYSQL_ALLOW_INSECURE_TRANSPORT` | `false` | Allow plain-text (no TLS) connections to a non-loopback MySQL host. Leave off: the password and data would cross the network unencrypted |
 | `-mysql-lock-check-interval` | `APP_MYSQL_LOCK_CHECK_INTERVAL` | `2s` | How often the single-instance lock is re-confirmed |
 | `-mysql-lock-check-timeout` | `APP_MYSQL_LOCK_CHECK_TIMEOUT` | `2s` | Timeout of one lock confirmation (loss is detected within about interval + timeout) |
-| `-session-key` | `APP_SESSION_KEY` | empty | **Secret.** Base64 of 32 random bytes (`openssl rand -base64 32`) encrypting the Telegram session. Required with MySQL |
+| `-session-key` | `APP_SESSION_KEY` | empty | **Secret, required.** Base64 of 32 random bytes (`openssl rand -base64 32`) encrypting the Telegram session |
 | `-session-key-file` | `APP_SESSION_KEY_FILE` | empty | File holding the base64 session key (set only one of the key and the file) |
+| `-telegram-api-id` | `APP_TELEGRAM_API_ID` | empty | **Required.** Your own `api_id` from <https://my.telegram.org> |
+| `-telegram-api-hash` | `APP_TELEGRAM_API_HASH` | empty | **Secret, required.** Your own `api_hash` (32 hexadecimal characters) |
+| `-telegram-api-hash-file` | `APP_TELEGRAM_API_HASH_FILE` | empty | File holding the `api_hash` (set only one of the value and the file) |
+| `-telegram-phone` | `APP_TELEGRAM_PHONE` | empty | **Secret, required.** Phone number of the account in international format, e.g. `+34600000000`. The API never accepts a phone number |
+| `-telegram-phone-file` | `APP_TELEGRAM_PHONE_FILE` | empty | File holding the phone number (set only one of the value and the file) |
+| `-telegram-account-key` | `APP_TELEGRAM_ACCOUNT_KEY` | derived | Name of the account's session row and instance lock (letters, digits, `.`, `_`, `-`; at most 64). Empty derives `acct-<hex>` from a SHA-256 of the phone number, so another account never reuses this one's session, and rotating the `api_hash` keeps it. The key can be brute-forced back to the phone number: logs show only its first characters |
+| `-telegram-start-timeout` | `APP_TELEGRAM_START_TIMEOUT` | `1m0s` | Maximum time to connect to Telegram at startup |
+| `-telegram-login-code-expiry` | `APP_TELEGRAM_LOGIN_CODE_EXPIRY` | `5m0s` | How long a requested code, and the 2FA step after it, stays usable |
+| `-telegram-login-code-interval` | `APP_TELEGRAM_LOGIN_CODE_INTERVAL` | `1m0s` | Minimum time between two code requests |
+| `-telegram-login-max-attempts` | `APP_TELEGRAM_LOGIN_MAX_ATTEMPTS` | `5` | Wrong codes accepted per requested code, and separately wrong passwords per 2FA step; then a new code is required |
+| `-telegram-login-code-requests-per-hour` | `APP_TELEGRAM_LOGIN_CODE_REQUESTS_PER_HOUR` | `5` | Code requests allowed in any hour |
+| `-telegram-login-code-requests-per-day` | `APP_TELEGRAM_LOGIN_CODE_REQUESTS_PER_DAY` | `10` | Code requests allowed in any 24 hours (at least the hourly cap) |
+| `-telegram-login-wrong-guesses-per-day` | `APP_TELEGRAM_LOGIN_WRONG_GUESSES_PER_DAY` | `15` | Wrong codes and passwords together allowed in any 24 hours, across all codes |
+| `-telegram-auth-check-interval` | `APP_TELEGRAM_AUTH_CHECK_INTERVAL` | `15m0s` | How often an authorized session is checked with Telegram; a session that is no longer authorized becomes `failed` / `auth_lost` |
 
-**Secrets:** flags are visible to every user of the host in the process list. In production, pass the DSN and the session key through the `_FILE` settings (mounted secrets) or environment variables, never as flags. Secret files are limited to 4 KiB; a file readable by group or others still loads (Kubernetes mounts default to `0644`) but logs a warning naming the file. A session key that is one byte repeated (such as all zeros) is refused. Logs show only the DSN's host, port and database, and secrets print as `[REDACTED]`. Losing the session key means logging in to Telegram again.
+**Secrets:** flags are visible to every user of the host in the process list. In production, pass the DSN, the session key, the `api_hash` and the phone number through the `_FILE` settings (mounted secrets) or environment variables, never as flags. Secret files are limited to 4 KiB; a file readable by group or others still loads (Kubernetes mounts default to `0644`) but logs a warning naming the file. A session key that is one byte repeated (such as all zeros) is refused. Logs show only the DSN's host, port and database, and secrets print as `[REDACTED]`. Losing the session key means logging in to Telegram again.
 
-MySQL is optional for now. Without a DSN the service runs as before. With one, it connects at startup, applies migrations, and enforces `parseTime`, UTC (`loc` and `time_zone`), `utf8mb4`, a strict `sql_mode`, server-side placeholders, and no multi-statement queries, local-file loading or cleartext passwords, whatever the DSN says.
+MySQL, the session key and the Telegram credentials are required: the service refuses to start without them. At startup it connects to MySQL, applies migrations, takes the single-instance lock, connects to Telegram and only then serves HTTP. The MySQL connection enforces `parseTime`, UTC (`loc` and `time_zone`), `utf8mb4`, a strict `sql_mode`, server-side placeholders, and no multi-statement queries, local-file loading or cleartext passwords, whatever the DSN says.
 
 **TLS:** a TCP connection to anything other than loopback (`127.0.0.0/8`, `::1`, `localhost`) needs TLS, or startup fails. Use `tls=true` in the DSN, which verifies the server certificate against the system roots. `tls=skip-verify` encrypts but accepts any certificate, so prefer `tls=true`. `tls=preferred` is refused because it falls back to plain text. Unix sockets need no TLS. `-mysql-allow-insecure-transport` disables the check.
 
@@ -119,10 +148,14 @@ MySQL is optional for now. Without a DSN the service runs as before. With one, i
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/livez` | none | Liveness probe |
-| GET | `/readyz` | none | Readiness probe; `503` until the server is ready |
+| GET | `/readyz` | none | Readiness probe; `503` until the server is ready. It does not depend on the Telegram login, so a logged-out service still accepts one |
 | GET | `/api/v1/health` | none | Health status with timestamp |
 | GET | `/api/v1/version` | none | Build version, time and app name |
 | GET | `/api/v1/dummyBusinessLogic` | Bearer JWT | Example protected endpoint, to be replaced |
+| GET | `/api/v1/telegram/status` | Bearer JWT | Login state, failure reason, connection state, frozen flag, retry-after and the authorized user's ID and username. Never the phone, code, code hash or password |
+| POST | `/api/v1/telegram/login/code` | Bearer JWT | Request a login code (no body). `202` with the status; `409` while a step runs, when authorized, or when the account is frozen; `429` with `Retry-After` when too soon or over a cap |
+| POST | `/api/v1/telegram/login/code/submit` | Bearer JWT | Body `{"code":"12345"}` (4 to 8 digits). `202` with the status; `400` on a malformed body; `409` when no code is pending |
+| POST | `/api/v1/telegram/login/password` | Bearer JWT | Body `{"password":"..."}` (1 to 256 characters, not trimmed). `202` with the status; `409` when no password is expected |
 | POST | `/api/v1/token` | none | **Development only**, exists only with `-jwt-dev-token-endpoint` |
 | GET | `/metrics` | none | Prometheus metrics (path set by `-metrics-path`) |
 | GET | `/swagger/` | none | Swagger UI (`/swagger/index.html`) |
@@ -158,8 +191,9 @@ MySQL is optional for now. Without a DSN the service runs as before. With one, i
 │   ├── config/                 # flags, APP_* env vars, validation
 │   ├── model/                  # request and response types
 │   ├── observability/          # OpenTelemetry and slog setup
-│   ├── repository/             # persistence adapters
-│   ├── service/                # business logic (JWT service)
+│   ├── repository/mysql/       # MySQL: session store, instance lock, migrations
+│   ├── service/                # business logic: JWT, Telegram login state machine
+│   ├── telegram/               # gotd adapter: client lifecycle, login, flood waits
 │   └── transport/http/
 │       ├── handlers/           # HTTP handlers
 │       ├── middleware/         # middleware chain and authorization
@@ -168,7 +202,7 @@ MySQL is optional for now. Without a DSN the service runs as before. With one, i
 └── .goreleaser.yaml            # release binaries and archives
 ```
 
-The planned Telegram, MySQL, storage and worker packages are listed in [`AGENTS.md`](AGENTS.md).
+The planned storage and worker packages are listed in [`AGENTS.md`](AGENTS.md).
 
 ## CI/CD
 

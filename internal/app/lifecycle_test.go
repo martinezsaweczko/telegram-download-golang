@@ -1,0 +1,362 @@
+package app_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"reflect"
+	"testing"
+	"time"
+
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+
+	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/server"
+)
+
+// recordingServer records when HTTP starts and stops.
+type recordingServer struct {
+	*server.HTTPServer
+	ev *events
+	// stopHook runs at the start of Stop, as during a slow drain.
+	stopHook func()
+}
+
+func (s *recordingServer) Start() error {
+	s.ev.add("http.start")
+	return s.HTTPServer.Start()
+}
+
+func (s *recordingServer) Stop(ctx context.Context) error {
+	s.ev.add("http.stop")
+	if s.stopHook != nil {
+		s.stopHook()
+	}
+	return s.HTTPServer.Stop(ctx)
+}
+
+type lifecycle struct {
+	app  *app.App
+	srv  *recordingServer
+	tg   *fakeTelegram
+	cfg  *config.Config
+	done chan error
+	stop context.CancelFunc
+}
+
+// runLifecycle runs an app with fakes until the test cancels it or it
+// returns on its own.
+func runLifecycle(t *testing.T, tg *fakeTelegram) *lifecycle {
+	t.Helper()
+	return runLifecycleWith(t, tg, nil)
+}
+
+func runLifecycleWith(t *testing.T, tg *fakeTelegram, setup func(*recordingServer)) *lifecycle {
+	t.Helper()
+	cfg := testConfig(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := &recordingServer{
+		HTTPServer: (&server.HTTPServerConfig{Address: "127.0.0.1", ReadHeaderTimeout: time.Second, Log: log}).New(),
+		ev:         tg.ev,
+	}
+	if setup != nil {
+		setup(srv)
+	}
+	a := tg.install(app.NewApp(cfg).
+		WithServer(srv).
+		WithLog(log).
+		WithObservability(&observability.ObservabilityInst{Trace: tracenoop.NewTracerProvider(), MeterProvider: metricnoop.NewMeterProvider()}).
+		WithBasePath("/api/v1"))
+	ctx, cancel := context.WithCancel(context.Background())
+	l := &lifecycle{app: a, srv: srv, tg: tg, cfg: cfg, done: make(chan error, 1), stop: cancel}
+	go func() { l.done <- a.Run(ctx) }()
+	t.Cleanup(cancel)
+	return l
+}
+
+func (l *lifecycle) waitReady(t *testing.T) {
+	t.Helper()
+	waitStarted(t, l.app, l.done)
+}
+
+// waitStopped fails unless the client is stopped within a short time.
+func waitStopped(t *testing.T, c *fakeClient, when string) {
+	t.Helper()
+	select {
+	case <-c.stopped():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("client not stopped promptly after the lock was lost %s", when)
+	}
+}
+
+func (l *lifecycle) wait(t *testing.T) error {
+	t.Helper()
+	select {
+	case err := <-l.done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run() did not return")
+		return nil
+	}
+}
+
+func TestRunStartsAndStopsInOrder(t *testing.T) {
+	l := runLifecycle(t, newFakeTelegram())
+	l.waitReady(t)
+	l.stop()
+	if err := l.wait(t); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "http.start",
+		"http.stop", "telegram.shutdown", "lock.release",
+	}
+	if got := l.tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v", got, want)
+	}
+}
+
+func TestRunWithLockHeldElsewhereNeverConnects(t *testing.T) {
+	tg := newFakeTelegram()
+	held := errors.New("instance lock is held by another session")
+	tg.lockErr = held
+	l := runLifecycle(t, tg)
+	err := l.wait(t)
+	if !errors.Is(err, held) {
+		t.Fatalf("Run() error = %v, want the lock error", err)
+	}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, []string{"lock.acquire"}) {
+		t.Errorf("lifecycle = %v, want only the lock attempt: no Telegram client, no HTTP", got)
+	}
+	if tg.factories != 0 {
+		t.Errorf("Telegram factory called %d times", tg.factories)
+	}
+}
+
+func TestRunStopsTheClientWhenTheLockIsLost(t *testing.T) {
+	tg := newFakeTelegram()
+	l := runLifecycle(t, tg)
+	l.waitReady(t)
+	tg.lock.lose()
+	waitStopped(t, tg.client, "while serving")
+
+	err := l.wait(t)
+	if !errors.Is(err, app.ErrInstanceLockLost) {
+		t.Fatalf("Run() error = %v, want ErrInstanceLockLost", err)
+	}
+	got := tg.ev.get()
+	want := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "http.start",
+		"telegram.stop", "telegram.shutdown", "http.stop", "lock.release",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v (client stopped and shut down first)", got, want)
+	}
+	tg.client.mu.Lock()
+	deadline := tg.client.shutdownDeadline
+	tg.client.mu.Unlock()
+	if left := time.Until(deadline); deadline.IsZero() || left > 5*time.Second {
+		t.Errorf("client shutdown after the loss has %v left, want at most 5s", left)
+	}
+	if l.app.Ready() {
+		t.Error("still ready after the lock was lost")
+	}
+}
+
+func TestRunAbortsStartupWhenTheLockIsLost(t *testing.T) {
+	tg := newFakeTelegram()
+	tg.client.startHook = func(ctx context.Context) error {
+		tg.lock.lose()
+		<-ctx.Done() // the startup context is cancelled by the loss
+		return ctx.Err()
+	}
+	l := runLifecycle(t, tg)
+	err := l.wait(t)
+	if !errors.Is(err, app.ErrInstanceLockLost) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want ErrInstanceLockLost and the cancelled start", err)
+	}
+	waitStopped(t, tg.client, "during the client start")
+	want := []string{"lock.acquire", "telegram.new", "telegram.start", "telegram.stop", "telegram.shutdown", "lock.release"}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v", got, want)
+	}
+}
+
+func TestRunAbortsStartupWhenTheLockIsLostDuringTheLoginCheck(t *testing.T) {
+	tg := newFakeTelegram()
+	tg.client.authHook = func(context.Context) {
+		tg.lock.lose()
+		<-tg.client.stopped() // the watcher stops the client
+	}
+	l := runLifecycle(t, tg)
+	err := l.wait(t)
+	if !errors.Is(err, app.ErrInstanceLockLost) {
+		t.Fatalf("Run() error = %v, want ErrInstanceLockLost", err)
+	}
+	for _, e := range tg.ev.get() {
+		if e == "http.start" {
+			t.Error("HTTP started after the lock was lost")
+		}
+	}
+	if l.app.Ready() {
+		t.Error("ready after the lock was lost")
+	}
+}
+
+func TestRunStopsTheClientWhenTheLockIsLostDuringShutdown(t *testing.T) {
+	tg := newFakeTelegram()
+	l := runLifecycleWith(t, tg, func(srv *recordingServer) {
+		// A slow HTTP drain: the lock is lost while requests finish.
+		srv.stopHook = func() {
+			tg.lock.lose()
+			waitStopped(t, tg.client, "during the HTTP drain")
+		}
+	})
+	l.waitReady(t)
+	l.stop()
+	err := l.wait(t)
+	if !errors.Is(err, app.ErrInstanceLockLost) {
+		t.Fatalf("Run() error = %v, want ErrInstanceLockLost", err)
+	}
+	want := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "http.start",
+		"http.stop", "telegram.stop", "telegram.shutdown", "lock.release",
+	}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v", got, want)
+	}
+}
+
+func TestRunFailsWhenTheClientCannotStart(t *testing.T) {
+	tg := newFakeTelegram()
+	tg.client.startErr = errors.New("dial tcp: connection refused")
+	l := runLifecycle(t, tg)
+	err := l.wait(t)
+	if !errors.Is(err, tg.client.startErr) {
+		t.Fatalf("Run() error = %v, want the start error", err)
+	}
+	want := []string{"lock.acquire", "telegram.new", "telegram.start", "telegram.shutdown", "lock.release"}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v, want %v", got, want)
+	}
+}
+
+func TestRunReturnsWhenTheClientStops(t *testing.T) {
+	tg := newFakeTelegram()
+	l := runLifecycle(t, tg)
+	l.waitReady(t)
+	fatal := errors.New("permanent connection error")
+	tg.client.finish(fatal)
+	err := l.wait(t)
+	if !errors.Is(err, fatal) {
+		t.Fatalf("Run() error = %v, want the client's error", err)
+	}
+}
+
+func TestTelegramRoutesNeedATokenAndReportTheStoredSession(t *testing.T) {
+	tg := newFakeTelegram()
+	tg.client.status = service.AuthStatus{Authorized: true, User: service.TelegramUser{ID: 5, Username: "owner"}}
+	l := runLifecycle(t, tg)
+	l.waitReady(t)
+	base := "http://" + l.srv.Addr().String() + "/api/v1"
+
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/telegram/status"},
+		{http.MethodPost, "/telegram/login/code"},
+		{http.MethodPost, "/telegram/login/code/submit"},
+		{http.MethodPost, "/telegram/login/password"},
+	} {
+		req, _ := http.NewRequest(route.method, base+route.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s %s without a token = %d, want 401", route.method, route.path, resp.StatusCode)
+		}
+	}
+
+	jwt, err := service.NewJWTService(service.JWTServiceConfig{
+		PrivateKey: l.cfg.JWT.PrivateKey, PublicKey: l.cfg.JWT.PublicKey,
+		Issuer: l.cfg.JWT.Issuer, TTL: time.Minute, Log: slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := jwt.GenerateToken("tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, base+"/telegram/status", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var st model.TelegramStatus
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || st.LoginState != "authorized" || st.User == nil || st.User.ID != 5 {
+		t.Errorf("status = %d %+v, want 200 authorized as user 5", resp.StatusCode, st)
+	}
+
+	// Readiness does not depend on Telegram.
+	if status, _ := get(t, "http://"+l.srv.Addr().String()+"/readyz"); status != http.StatusOK {
+		t.Errorf("/readyz = %d, want 200", status)
+	}
+}
+
+func TestReadinessDoesNotNeedTelegramLogin(t *testing.T) {
+	tg := newFakeTelegram() // unauthorized session
+	l := runLifecycle(t, tg)
+	l.waitReady(t)
+	if status, _ := get(t, "http://"+l.srv.Addr().String()+"/readyz"); status != http.StatusOK {
+		t.Errorf("/readyz of a logged-out service = %d, want 200", status)
+	}
+}
+
+func TestRunUsesTheInjectedShutdownDeadline(t *testing.T) {
+	tg := newFakeTelegram()
+	cfg := testConfig(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := (&server.HTTPServerConfig{Address: "127.0.0.1", ReadHeaderTimeout: time.Second, Log: log}).New()
+	var gotDeadline time.Time
+	lock := &deadlineLock{fakeLock: tg.lock, got: &gotDeadline}
+	want := time.Now().Add(42 * time.Second)
+	a := tg.install(app.NewApp(cfg).WithServer(srv).WithLog(log).
+		WithObservability(&observability.ObservabilityInst{Trace: tracenoop.NewTracerProvider(), MeterProvider: metricnoop.NewMeterProvider()}).
+		WithShutdownDeadline(func() time.Time { return want })).
+		WithInstanceLock(func(context.Context) (app.InstanceLock, error) { return lock, nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	waitStarted(t, a, done)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !gotDeadline.Equal(want) {
+		t.Errorf("lock released with deadline %v, want the injected %v", gotDeadline, want)
+	}
+}
+
+type deadlineLock struct {
+	*fakeLock
+	got *time.Time
+}
+
+func (l *deadlineLock) Release(ctx context.Context) error {
+	*l.got, _ = ctx.Deadline()
+	return l.fakeLock.Release(ctx)
+}

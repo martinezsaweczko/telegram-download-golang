@@ -39,26 +39,24 @@ func writeFile(t *testing.T, name, content string) string {
 	return path
 }
 
-func TestLoadMySQLDisabledByDefault(t *testing.T) {
-	cfg, err := config.Load(nil, getenvFrom(writeKeys(t)))
+func TestLoadMySQLDefaults(t *testing.T) {
+	cfg, err := config.Load(nil, getenvFrom(requiredEnv(t)))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
-	}
-	if cfg.MySQL.Enabled() {
-		t.Error("MySQL enabled without a DSN")
 	}
 	checks := []struct {
 		name string
 		got  any
 		want any
 	}{
+		{"dsn set", cfg.MySQL.DSN.IsSet(), true},
 		{"max open conns", cfg.MySQL.MaxOpenConns, config.DefaultMySQLMaxOpenConns},
 		{"max idle conns", cfg.MySQL.MaxIdleConns, config.DefaultMySQLMaxIdleConns},
 		{"conn max lifetime", cfg.MySQL.ConnMaxLifetime, config.DefaultMySQLConnMaxLifetime},
 		{"conn max idle time", cfg.MySQL.ConnMaxIdleTime, config.DefaultMySQLConnMaxIdleTime},
 		{"connect timeout", cfg.MySQL.ConnectTimeout, config.DefaultMySQLConnectTimeout},
 		{"migrate", cfg.MySQL.Migrate, true},
-		{"session key set", cfg.Session.Key.IsSet(), false},
+		{"session key set", cfg.Session.Key.IsSet(), true},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -68,7 +66,7 @@ func TestLoadMySQLDisabledByDefault(t *testing.T) {
 }
 
 func TestLoadMySQLAndSessionKeySources(t *testing.T) {
-	keys := writeKeys(t)
+	keys := without(requiredEnv(t), "APP_MYSQL_DSN", "APP_SESSION_KEY")
 	raw, encoded := newSessionKey(t)
 	dsnFile := writeFile(t, "dsn", testDSN+"\n")
 	keyFile := writeFile(t, "key", encoded+"\n")
@@ -89,9 +87,6 @@ func TestLoadMySQLAndSessionKeySources(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load() error = %v", err)
 			}
-			if !cfg.MySQL.Enabled() {
-				t.Fatal("MySQL not enabled")
-			}
 			if got := cfg.MySQL.DSN.Reveal(); got != testDSN {
 				t.Errorf("DSN = %q, want %q (trailing newline trimmed)", got, testDSN)
 			}
@@ -104,7 +99,7 @@ func TestLoadMySQLAndSessionKeySources(t *testing.T) {
 
 func TestLoadMySQLSettingsFromEnvironment(t *testing.T) {
 	_, encoded := newSessionKey(t)
-	env := withEnv(writeKeys(t), map[string]string{
+	env := withEnv(requiredEnv(t), map[string]string{
 		"APP_MYSQL_DSN":                testDSN,
 		"APP_SESSION_KEY":              encoded,
 		"APP_MYSQL_MAX_OPEN_CONNS":     "4",
@@ -126,7 +121,7 @@ func TestLoadMySQLSettingsFromEnvironment(t *testing.T) {
 }
 
 func TestLoadRejectsInvalidMySQLConfiguration(t *testing.T) {
-	keys := writeKeys(t)
+	keys := without(requiredEnv(t), "APP_MYSQL_DSN", "APP_SESSION_KEY")
 	_, encoded := newSessionKey(t)
 	short := base64.StdEncoding.EncodeToString(make([]byte, 16))
 	long := base64.StdEncoding.EncodeToString(make([]byte, 33))
@@ -142,10 +137,11 @@ func TestLoadRejectsInvalidMySQLConfiguration(t *testing.T) {
 		env     map[string]string
 		wantErr string
 	}{
+		{name: "missing dsn", env: map[string]string{"APP_SESSION_KEY": encoded}, wantErr: "MySQL DSN is required"},
+		{name: "missing session key", env: map[string]string{"APP_MYSQL_DSN": testDSN}, wantErr: "session key is required"},
 		{name: "dsn value and file", env: map[string]string{"APP_MYSQL_DSN": testDSN, "APP_MYSQL_DSN_FILE": dsnFile, "APP_SESSION_KEY": encoded}, wantErr: "only one of -mysql-dsn and -mysql-dsn-file"},
 		{name: "missing dsn file", env: map[string]string{"APP_MYSQL_DSN_FILE": "/does/not/exist", "APP_SESSION_KEY": encoded}, wantErr: "MySQL DSN file"},
 		{name: "empty dsn file", env: map[string]string{"APP_MYSQL_DSN_FILE": emptyFile, "APP_SESSION_KEY": encoded}, wantErr: "MySQL DSN file is empty"},
-		{name: "dsn without session key", env: map[string]string{"APP_MYSQL_DSN": testDSN}, wantErr: "session key is required"},
 		{name: "key value and file", env: map[string]string{"APP_MYSQL_DSN": testDSN, "APP_SESSION_KEY": encoded, "APP_SESSION_KEY_FILE": keyFile}, wantErr: "only one of -session-key and -session-key-file"},
 		{name: "missing key file", env: map[string]string{"APP_MYSQL_DSN": testDSN, "APP_SESSION_KEY_FILE": "/does/not/exist"}, wantErr: "session key file"},
 		{name: "empty key file", env: map[string]string{"APP_MYSQL_DSN": testDSN, "APP_SESSION_KEY_FILE": emptyFile}, wantErr: "session key file is empty"},
@@ -181,7 +177,7 @@ func TestLoadRejectsInvalidMySQLConfiguration(t *testing.T) {
 
 func TestSecretsAreRedacted(t *testing.T) {
 	_, encoded := newSessionKey(t)
-	cfg, err := config.Load(nil, getenvFrom(withEnv(writeKeys(t), map[string]string{
+	cfg, err := config.Load(nil, getenvFrom(withEnv(requiredEnv(t), map[string]string{
 		"APP_MYSQL_DSN":   testDSN,
 		"APP_SESSION_KEY": encoded,
 	})))
@@ -233,7 +229,7 @@ func TestSecretZeroValue(t *testing.T) {
 }
 
 func TestLoadLockAndTransportSettings(t *testing.T) {
-	keys := writeKeys(t)
+	keys := requiredEnv(t)
 	cfg, err := config.Load(nil, getenvFrom(keys))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -261,7 +257,7 @@ func TestLoadLockAndTransportSettings(t *testing.T) {
 }
 
 func TestLoadRejectsWeakOrOversizedSecrets(t *testing.T) {
-	keys := writeKeys(t)
+	keys := without(requiredEnv(t), "APP_MYSQL_DSN", "APP_SESSION_KEY")
 	zeros := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	repeated := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x41}, 32))
 	big := writeFile(t, "big", strings.Repeat("x", 4097))
@@ -272,9 +268,9 @@ func TestLoadRejectsWeakOrOversizedSecrets(t *testing.T) {
 		env     map[string]string
 		wantErr string
 	}{
-		{name: "all-zero key", env: map[string]string{"APP_SESSION_KEY": zeros}, wantErr: "random"},
-		{name: "repeated-byte key", env: map[string]string{"APP_SESSION_KEY": repeated}, wantErr: "random"},
-		{name: "oversized key file", env: map[string]string{"APP_SESSION_KEY_FILE": big}, wantErr: "larger than 4096 bytes"},
+		{name: "all-zero key", env: map[string]string{"APP_MYSQL_DSN": testDSN, "APP_SESSION_KEY": zeros}, wantErr: "random"},
+		{name: "repeated-byte key", env: map[string]string{"APP_MYSQL_DSN": testDSN, "APP_SESSION_KEY": repeated}, wantErr: "random"},
+		{name: "oversized key file", env: map[string]string{"APP_MYSQL_DSN": testDSN, "APP_SESSION_KEY_FILE": big}, wantErr: "larger than 4096 bytes"},
 		{name: "oversized DSN file", env: map[string]string{"APP_MYSQL_DSN_FILE": big, "APP_SESSION_KEY": encoded}, wantErr: "larger than 4096 bytes"},
 	}
 	for _, tt := range tests {
@@ -291,7 +287,7 @@ func TestLoadRejectsWeakOrOversizedSecrets(t *testing.T) {
 }
 
 func TestLoadWarnsAboutReadableSecretFiles(t *testing.T) {
-	keys := writeKeys(t)
+	keys := without(requiredEnv(t), "APP_MYSQL_DSN", "APP_SESSION_KEY")
 	_, encoded := newSessionKey(t)
 	dsnFile := writeFile(t, "dsn", testDSN)
 	keyFile := writeFile(t, "key", encoded)

@@ -1,0 +1,248 @@
+package telegram
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	td "github.com/gotd/td/telegram"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+	"github.com/gotd/td/tgtest"
+	"github.com/gotd/td/tgtest/cluster"
+	"github.com/gotd/td/transport"
+
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
+)
+
+const testDC = 2
+
+// lockedStore is a concurrency-safe in-memory SessionStore.
+type lockedStore struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (s *lockedStore) Load(context.Context) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data == nil {
+		return nil, ErrSessionNotFound
+	}
+	return append([]byte(nil), s.data...), nil
+}
+
+func (s *lockedStore) Store(_ context.Context, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data = append([]byte(nil), data...)
+	return nil
+}
+
+// startCluster runs an in-process MTProto server on loopback (gotd's
+// tgtest), so the client is exercised end to end without contacting
+// Telegram. setup registers the RPC handlers of the DC.
+func startCluster(t *testing.T, setup func(d *tgtest.Dispatcher)) *cluster.Cluster {
+	t.Helper()
+	c := cluster.NewCluster(cluster.Options{Protocol: transport.Intermediate})
+	setup(c.Dispatch(testDC, "dc"))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Up(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("cluster stopped with: %v", err)
+		}
+	})
+	select {
+	case <-c.Ready():
+	case err := <-done:
+		t.Fatalf("cluster: %v", err)
+	}
+	return c
+}
+
+func newClusterClient(t *testing.T, c *cluster.Cluster, store SessionStore) *Client {
+	t.Helper()
+	client, err := New(Config{
+		APIID:   testAPIID,
+		APIHash: testAPIHash,
+		Phone:   testPhone,
+		Session: store,
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		options: func(o *td.Options) {
+			o.PublicKeys = c.Keys()
+			o.Resolver = c.Resolver()
+			o.DCList = c.List()
+			o.DC = testDC
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return client
+}
+
+// TestClientLifecycleAndLogin starts the client, logs in through the real
+// gotd client, the flood wait Waiter and the rate limiter, and shuts down.
+// The first sign in gets FLOOD_WAIT_1: the Waiter must be running to wait
+// it out and retry, and its callback must report the wait.
+func TestClientLifecycleAndLogin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs an in-process MTProto server")
+	}
+	var signIns atomic.Int32
+	c := startCluster(t, func(d *tgtest.Dispatcher) {
+		d.HandleFunc(tg.AuthSendCodeRequestTypeID, func(s *tgtest.Server, req *tgtest.Request) error {
+			return s.SendResult(req, &tg.AuthSentCode{Type: &tg.AuthSentCodeTypeApp{}, PhoneCodeHash: testCodeHash})
+		})
+		d.HandleFunc(tg.AuthSignInRequestTypeID, func(s *tgtest.Server, req *tgtest.Request) error {
+			if signIns.Add(1) == 1 {
+				return s.SendErr(req, tgerr.New(420, "FLOOD_WAIT_1"))
+			}
+			return s.SendResult(req, &tg.AuthAuthorization{User: &tg.User{ID: 42, Username: "owner"}})
+		})
+		d.HandleFunc(tg.UsersGetUsersRequestTypeID, func(s *tgtest.Server, req *tgtest.Request) error {
+			return s.SendVector(req, &tg.User{ID: 42, Username: "owner", Self: true})
+		})
+	})
+	store := &lockedStore{}
+	client := newClusterClient(t, c, store)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := client.Start(ctx); err == nil {
+		t.Error("second Start() = nil, want an error")
+	}
+	if st := client.ConnectionStatus().State; st != service.ConnectionConnected {
+		t.Errorf("connection state after Start = %s, want connected", st)
+	}
+
+	sent, err := client.SendCode(ctx)
+	if err != nil {
+		t.Fatalf("SendCode() error = %v", err)
+	}
+	user, err := client.SignIn(ctx, sent.Handle, testCode)
+	if err != nil {
+		t.Fatalf("SignIn() error = %v", err)
+	}
+	if user.ID != 42 || signIns.Load() != 2 {
+		t.Errorf("SignIn() = %+v after %d attempts, want user 42 after a flood wait retry", user, signIns.Load())
+	}
+	if until := client.ConnectionStatus().FloodWaitUntil; until.IsZero() {
+		t.Error("the flood wait was not reported")
+	}
+	if st, err := client.AuthStatus(ctx); err != nil || !st.Authorized {
+		t.Errorf("AuthStatus() = %+v, %v", st, err)
+	}
+	if data, _ := store.Load(ctx); len(data) == 0 {
+		t.Error("no session was stored")
+	}
+
+	if err := client.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() error = %v", err)
+	}
+	select {
+	case <-client.Done():
+	default:
+		t.Error("Done() not closed after Shutdown")
+	}
+	if err := client.Err(); err != nil {
+		t.Errorf("Err() after a clean Shutdown = %v", err)
+	}
+	if _, err := client.SendCode(ctx); err == nil {
+		t.Error("SendCode() after Shutdown = nil error")
+	}
+}
+
+// TestClientLongFloodWaitIsTyped: a flood wait above the Waiter's maximum
+// is returned through the real Waiter, not waited out, and still maps to
+// the typed error with its duration.
+func TestClientLongFloodWaitIsTyped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs an in-process MTProto server")
+	}
+	var signIns atomic.Int32
+	c := startCluster(t, func(d *tgtest.Dispatcher) {
+		d.HandleFunc(tg.AuthSignInRequestTypeID, func(s *tgtest.Server, req *tgtest.Request) error {
+			signIns.Add(1)
+			return s.SendErr(req, tgerr.New(420, "FLOOD_WAIT_3600"))
+		})
+	})
+	client := newClusterClient(t, c, &lockedStore{})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	t.Cleanup(func() { _ = client.Shutdown(context.Background()) })
+
+	_, err := client.SignIn(ctx, service.NewCodeHandle(testCodeHash), testCode)
+	var flood *service.FloodWaitError
+	if !errors.As(err, &flood) || flood.Wait != time.Hour {
+		t.Fatalf("SignIn() error = %v, want a FloodWaitError of 1h", err)
+	}
+	var rpc *service.RPCError
+	if !errors.As(err, &rpc) || rpc.Code != 420 || rpc.Type != "FLOOD_WAIT" {
+		t.Errorf("SignIn() error = %v, want the RPC code and type kept", err)
+	}
+	if n := signIns.Load(); n != 1 {
+		t.Errorf("sign in sent %d times, want 1 (no retry past the maximum wait)", n)
+	}
+	if until := client.ConnectionStatus().FloodWaitUntil; time.Until(until) < 59*time.Minute {
+		t.Errorf("FloodWaitUntil = %v, want about an hour ahead", until)
+	}
+}
+
+func TestClientStopEndsTheClient(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs an in-process MTProto server")
+	}
+	c := startCluster(t, func(*tgtest.Dispatcher) {})
+	client := newClusterClient(t, c, &lockedStore{})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	client.Stop()
+	select {
+	case <-client.Done():
+	case <-ctx.Done():
+		t.Fatal("Done() not closed after Stop")
+	}
+	if err := client.Shutdown(ctx); err != nil {
+		t.Errorf("Shutdown() after Stop error = %v", err)
+	}
+}
+
+func TestClientStartFailsWithinItsContext(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs an in-process MTProto server")
+	}
+	c := startCluster(t, func(*tgtest.Dispatcher) {})
+	client := newClusterClient(t, c, &lockedStore{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := client.Start(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start() with a cancelled context error = %v, want context.Canceled", err)
+	}
+	select {
+	case <-client.Done():
+	default:
+		t.Error("Done() not closed after a failed Start")
+	}
+	if err := client.Shutdown(t.Context()); err != nil {
+		t.Errorf("Shutdown() after a failed Start error = %v", err)
+	}
+}

@@ -28,6 +28,7 @@ type Config struct {
 	JWT           JWTConfig
 	MySQL         MySQLConfig
 	Session       SessionConfig
+	Telegram      TelegramConfig
 
 	// Warnings lists problems that do not stop the service, such as a
 	// secret file readable by others. The caller logs them. They never
@@ -62,7 +63,12 @@ func (ce *ConfigError) Unwrap() []error {
 }
 
 // secretFlags lists flags whose values must never appear in errors or output.
-var secretFlags = map[string]bool{"mysql-dsn": true, "session-key": true}
+var secretFlags = map[string]bool{
+	"mysql-dsn":         true,
+	"session-key":       true,
+	"telegram-api-hash": true,
+	"telegram-phone":    true,
+}
 
 // EnvName returns the environment variable that sets the given flag.
 func EnvName(flagName string) string {
@@ -107,7 +113,7 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 
 	// MySQL. Secrets use fs.Func so no default or current value is ever
 	// printed, and setting them cannot fail with an error that quotes them.
-	fs.Func("mysql-dsn", "MySQL DSN, e.g. user:pass@tcp(host:3306)/db (secret: prefer -mysql-dsn-file; empty disables MySQL)", func(v string) error {
+	fs.Func("mysql-dsn", "MySQL DSN, e.g. user:pass@tcp(host:3306)/db (secret: prefer -mysql-dsn-file; required)", func(v string) error {
 		cfg.MySQL.DSN = NewSecret(v)
 		return nil
 	})
@@ -123,11 +129,34 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.DurationVar(&cfg.MySQL.LockCheckTimeout, "mysql-lock-check-timeout", DefaultMySQLLockCheckTimeout, "Timeout of one single-instance lock confirmation")
 
 	// Telegram session encryption
-	fs.Func("session-key", "Base64 of the 32-byte key encrypting the Telegram session (secret: prefer -session-key-file; required with MySQL)", func(v string) error {
+	fs.Func("session-key", "Base64 of the 32-byte key encrypting the Telegram session (secret: prefer -session-key-file; required)", func(v string) error {
 		cfg.Session.encoded = NewSecret(v)
 		return nil
 	})
 	fs.StringVar(&cfg.Session.KeyFile, "session-key-file", "", "File holding the base64 session encryption key")
+
+	// Telegram. The phone number comes only from here: the API never
+	// accepts one, so a token holder cannot log in another account.
+	fs.IntVar(&cfg.Telegram.APIID, "telegram-api-id", 0, "Your Telegram api_id from https://my.telegram.org (required)")
+	fs.Func("telegram-api-hash", "Your Telegram api_hash (secret: prefer -telegram-api-hash-file; required)", func(v string) error {
+		cfg.Telegram.APIHash = NewSecret(v)
+		return nil
+	})
+	fs.StringVar(&cfg.Telegram.APIHashFile, "telegram-api-hash-file", "", "File holding the Telegram api_hash")
+	fs.Func("telegram-phone", "Phone number of the Telegram account in international format, e.g. +34600000000 (secret: prefer -telegram-phone-file; required)", func(v string) error {
+		cfg.Telegram.Phone = NewSecret(v)
+		return nil
+	})
+	fs.StringVar(&cfg.Telegram.PhoneFile, "telegram-phone-file", "", "File holding the Telegram phone number")
+	fs.StringVar(&cfg.Telegram.AccountKey, "telegram-account-key", "", "Name of the account's session row and instance lock (empty derives it from the phone number)")
+	fs.DurationVar(&cfg.Telegram.StartTimeout, "telegram-start-timeout", DefaultTelegramStartTimeout, "Maximum time to connect to Telegram at startup")
+	fs.DurationVar(&cfg.Telegram.LoginCodeExpiry, "telegram-login-code-expiry", DefaultTelegramLoginCodeExpiry, "How long a requested login code, and the 2FA step after it, stays usable")
+	fs.DurationVar(&cfg.Telegram.LoginCodeInterval, "telegram-login-code-interval", DefaultTelegramLoginCodeInterval, "Minimum time between two login code requests")
+	fs.IntVar(&cfg.Telegram.LoginMaxAttempts, "telegram-login-max-attempts", DefaultTelegramLoginMaxAttempts, "Wrong codes accepted per requested code, and wrong passwords per 2FA step")
+	fs.IntVar(&cfg.Telegram.LoginCodeRequestsPerHour, "telegram-login-code-requests-per-hour", DefaultTelegramLoginCodeRequestsPerHour, "Maximum login code requests in any hour")
+	fs.IntVar(&cfg.Telegram.LoginCodeRequestsPerDay, "telegram-login-code-requests-per-day", DefaultTelegramLoginCodeRequestsPerDay, "Maximum login code requests in any 24 hours")
+	fs.IntVar(&cfg.Telegram.LoginWrongGuessesPerDay, "telegram-login-wrong-guesses-per-day", DefaultTelegramLoginWrongGuessesPerDay, "Maximum wrong codes and passwords together in any 24 hours")
+	fs.DurationVar(&cfg.Telegram.AuthCheckInterval, "telegram-auth-check-interval", DefaultTelegramAuthCheckInterval, "How often an authorized session is checked with Telegram")
 
 	return fs
 }
@@ -183,7 +212,12 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 	if err != nil {
 		errs = append(errs, err)
 	}
-	warnings, err = cfg.Session.resolve(cfg.MySQL.Enabled())
+	warnings, err = cfg.Session.resolve()
+	cfg.Warnings = append(cfg.Warnings, warnings...)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	warnings, err = cfg.Telegram.resolve()
 	cfg.Warnings = append(cfg.Warnings, warnings...)
 	if err != nil {
 		errs = append(errs, err)

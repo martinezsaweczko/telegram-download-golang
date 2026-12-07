@@ -1,13 +1,17 @@
-// Package app wires the configuration, logger, observability providers and
-// HTTP handlers together and runs the server with graceful shutdown.
+// Package app wires the configuration, logger, observability providers,
+// the single-instance lock, the Telegram client and the HTTP handlers
+// together, and runs them with an ordered graceful shutdown.
 package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
@@ -33,6 +37,51 @@ type Server interface {
 	HandleFuncWithMiddleware(pattern string, handler func(http.ResponseWriter, *http.Request), middlewares ...middleware.Middleware)
 }
 
+// ErrInstanceLockLost is returned by Run when the single-instance lock is
+// lost. The Telegram client has been stopped: another instance may now use
+// the session, and Telegram invalidates a session used from two places.
+var ErrInstanceLockLost = errors.New("instance lock lost")
+
+// lockLostShutdownTimeout bounds the client's shutdown after the lock is
+// lost, which runs before every other shutdown step.
+const lockLostShutdownTimeout = 5 * time.Second
+
+// InstanceLock is a held single-instance lock.
+type InstanceLock interface {
+	// Lost is closed when the lock can no longer be confirmed.
+	Lost() <-chan struct{}
+	// Err returns why the lock was lost.
+	Err() error
+	// Release releases the lock.
+	Release(ctx context.Context) error
+}
+
+// LockAcquirer takes the single-instance lock without waiting, or fails
+// (for example because another instance holds it).
+type LockAcquirer func(ctx context.Context) (InstanceLock, error)
+
+// TelegramClient is the Telegram client: the login operations, its status
+// and its lifecycle.
+type TelegramClient interface {
+	service.TelegramAuth
+	service.TelegramConnection
+	// Start connects; ctx bounds the startup only.
+	Start(ctx context.Context) error
+	// Stop stops the client without waiting.
+	Stop()
+	// Shutdown stops the client and waits until ctx ends.
+	Shutdown(ctx context.Context) error
+	// Done is closed when the started client stops.
+	Done() <-chan struct{}
+	// Err returns why the client stopped.
+	Err() error
+}
+
+// TelegramFactory builds the Telegram client. It is called only once the
+// instance lock is held, so a second instance never creates one. The
+// client must stop persisting its session once lock.Lost is closed.
+type TelegramFactory func(lock InstanceLock) (TelegramClient, error)
+
 // Handlers groups the HTTP handlers registered by the application.
 type Handlers struct {
 	metricsHandler            *handlers.MetricsHandler
@@ -41,6 +90,7 @@ type Handlers struct {
 	tokenHandler              *handlers.TokenHandler
 	healthHandler             *handlers.HealthHandler
 	dummyBusinessLogicHandler *handlers.DummyBusinessLogicHandler
+	telegramHandler           *handlers.TelegramHandler
 }
 
 // App wires configuration, logging, observability and HTTP handlers onto a
@@ -54,13 +104,20 @@ type App struct {
 	jwtService    *service.JWTService
 	buildInfo     model.BuildInfo
 	basePath      string
+	acquireLock   LockAcquirer
+	newTelegram   TelegramFactory
+	login         *service.LoginService
+	now           func() time.Time
+	deadline      func() time.Time
 	ready         atomic.Bool
+	readyCh       chan struct{}
+	readyOnce     sync.Once
 }
 
 // NewApp creates an App for cfg. Inject its dependencies with the With*
 // methods before calling Run.
 func NewApp(cfg *config.Config) *App {
-	return &App{config: cfg}
+	return &App{config: cfg, readyCh: make(chan struct{})}
 }
 
 // WithServer sets the HTTP server and returns the app instance for chaining
@@ -93,63 +150,316 @@ func (app *App) WithBasePath(basePath string) *App {
 	return app
 }
 
+// WithInstanceLock sets how the single-instance lock is acquired and
+// returns the app instance for chaining.
+func (app *App) WithInstanceLock(acquire LockAcquirer) *App {
+	app.acquireLock = acquire
+	return app
+}
+
+// WithTelegram sets the Telegram client factory and returns the app
+// instance for chaining.
+func (app *App) WithTelegram(factory TelegramFactory) *App {
+	app.newTelegram = factory
+	return app
+}
+
+// WithClock sets the clock of the login state machine and returns the app
+// instance for chaining. The default is time.Now.
+func (app *App) WithClock(now func() time.Time) *App {
+	app.now = now
+	return app
+}
+
+// WithShutdownDeadline sets the function fixing the shutdown deadline and
+// returns the app instance for chaining. It is called once shutdown begins,
+// so the caller can share one deadline between Run and its own cleanup.
+// The default is the configured shutdown timeout from that moment.
+func (app *App) WithShutdownDeadline(deadline func() time.Time) *App {
+	app.deadline = deadline
+	return app
+}
+
 // Ready reports whether the app is serving and ready for traffic. It becomes
 // true once the server has started and false as soon as shutdown begins.
 func (app *App) Ready() bool {
 	return app.ready.Load()
 }
 
-// Run registers the routes, starts the server and blocks until ctx is
-// cancelled (for example by SIGINT or SIGTERM through signal.NotifyContext)
-// or the server fails. On cancellation it clears readiness and shuts the
-// server down gracefully within the configured shutdown timeout.
+// Started is closed once the server has started, the first time the app
+// becomes ready. It stays closed after shutdown.
+func (app *App) Started() <-chan struct{} {
+	return app.readyCh
+}
+
+func (app *App) setReady() {
+	app.ready.Store(true)
+	app.readyOnce.Do(func() { close(app.readyCh) })
+}
+
+// Run starts everything in order and blocks until ctx is cancelled (for
+// example by SIGINT or SIGTERM through signal.NotifyContext), the server
+// fails, the Telegram client stops, or the instance lock is lost.
+//
+// Start order: acquire the instance lock, start the Telegram client, check
+// its authorization, then start HTTP. When the lock is held elsewhere Run
+// fails before any Telegram client exists. Shutdown runs in reverse under
+// one deadline: clear readiness, stop HTTP, cancel login steps, stop the
+// client, release the lock. MySQL and telemetry are closed by the caller
+// after Run returns.
+//
+// The lock is watched from the moment it is acquired until Run returns.
+// When it is lost, at any point, the client is stopped at once, then shut
+// down (bounded by a few seconds) before any other shutdown step, and Run
+// returns an error matching ErrInstanceLockLost.
 func (app *App) Run(ctx context.Context) error {
-	// Validate required dependencies
-	if app.server == nil {
-		return fmt.Errorf("server dependency is required: use WithServer() to inject it")
+	if err := app.validate(); err != nil {
+		return err
 	}
-	if app.log == nil {
-		return fmt.Errorf("logger dependency is required: use WithLog() to inject it")
+
+	lock, err := app.acquireLock(ctx)
+	if err != nil {
+		return fmt.Errorf("acquiring the instance lock: %w", err)
 	}
-	if app.observability == nil {
-		return fmt.Errorf("observability dependency is required: use WithObservability() to inject it")
+	app.log.InfoContext(ctx, "Instance lock acquired")
+
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	guard := &lockGuard{lock: lock, log: app.log}
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go guard.watch(runCtx, cancelRun, watchDone)
+
+	st := &stopper{app: app, lock: lock, guard: guard}
+
+	client, err := app.newTelegram(lock)
+	if err != nil {
+		return st.stop(ctx, fmt.Errorf("creating the Telegram client: %w", err))
+	}
+	// From here a loss stops the client, even while it starts.
+	guard.setClient(client)
+	st.client = client
+
+	startCtx, cancel := context.WithTimeout(runCtx, app.config.Telegram.StartTimeout)
+	err = client.Start(startCtx)
+	cancel()
+	if err != nil {
+		return st.stop(ctx, err)
+	}
+	if guard.isLost() {
+		return st.stop(ctx, nil)
+	}
+
+	app.login, err = service.NewLoginService(service.LoginServiceConfig{
+		Telegram:            client,
+		Connection:          client,
+		CodeExpiry:          app.config.Telegram.LoginCodeExpiry,
+		CodeInterval:        app.config.Telegram.LoginCodeInterval,
+		MaxAttempts:         app.config.Telegram.LoginMaxAttempts,
+		CodeRequestsPerHour: app.config.Telegram.LoginCodeRequestsPerHour,
+		CodeRequestsPerDay:  app.config.Telegram.LoginCodeRequestsPerDay,
+		WrongGuessesPerDay:  app.config.Telegram.LoginWrongGuessesPerDay,
+		AuthCheckInterval:   app.config.Telegram.AuthCheckInterval,
+		Now:                 app.now,
+		Log:                 app.log,
+	})
+	if err != nil {
+		return st.stop(ctx, err)
+	}
+	if err := app.login.Start(runCtx); err != nil {
+		return st.stop(ctx, err)
+	}
+	st.login = app.login
+	if guard.isLost() {
+		return st.stop(ctx, nil)
 	}
 
 	// Initialize handlers and register routes before starting the server
 	if err := app.initHandlers(); err != nil {
-		return fmt.Errorf("failed to initialize handlers: %w", err)
+		return st.stop(ctx, fmt.Errorf("failed to initialize handlers: %w", err))
 	}
 	if err := app.registerRoutes(); err != nil {
-		return err
+		return st.stop(ctx, err)
 	}
 
+	if guard.isLost() {
+		return st.stop(ctx, nil)
+	}
 	if err := app.server.Start(); err != nil {
-		return fmt.Errorf("failed to start server: %w", err)
+		return st.stop(ctx, fmt.Errorf("failed to start server: %w", err))
 	}
-	app.ready.Store(true)
+	st.httpStarted = true
+	app.setReady()
 
-	// Wait for cancellation or a fatal server error
+	var cause error
 	select {
-	case <-ctx.Done():
-		app.log.Info("Shutdown requested", "cause", context.Cause(ctx))
+	case <-runCtx.Done():
+		if !guard.isLost() {
+			app.log.Info("Shutdown requested", "cause", context.Cause(ctx))
+		}
 	case err := <-app.server.Errors():
-		app.ready.Store(false)
-		return fmt.Errorf("server error: %w", err)
+		cause = fmt.Errorf("server error: %w", err)
+	case <-client.Done():
+		if !guard.isLost() {
+			cause = fmt.Errorf("telegram client stopped: %w", errors.Join(errors.New("unexpected stop"), client.Err()))
+		}
 	}
+	return st.stop(ctx, cause)
+}
 
-	// Stop advertising readiness before draining connections.
+// lockGuard stops the Telegram client as soon as the instance lock is lost.
+type lockGuard struct {
+	lock InstanceLock
+	log  *slog.Logger
+
+	mu     sync.Mutex
+	client TelegramClient
+	lost   bool
+}
+
+// watch waits for the loss of the lock until done is closed. On a loss it
+// stops the client first, then cancels the run.
+func (g *lockGuard) watch(ctx context.Context, cancelRun context.CancelCauseFunc, done <-chan struct{}) {
+	select {
+	case <-g.lock.Lost():
+	case <-done:
+		return
+	}
+	g.mu.Lock()
+	g.lost = true
+	client := g.client
+	g.mu.Unlock()
+	if client != nil {
+		// Stop Telegram traffic first: another instance may already hold
+		// the lock and use the session.
+		client.Stop()
+	}
+	g.log.ErrorContext(ctx, "Instance lock lost; Telegram client stopped", "error", g.lock.Err())
+	cancelRun(g.lostError())
+}
+
+// setClient registers the client to stop, stopping it now if the lock is
+// already lost.
+func (g *lockGuard) setClient(client TelegramClient) {
+	g.mu.Lock()
+	g.client = client
+	lost := g.lost
+	g.mu.Unlock()
+	if lost {
+		client.Stop()
+	}
+}
+
+// isLost reports whether the lock is lost. It checks the lock itself too,
+// so it is true even before the watcher has run.
+func (g *lockGuard) isLost() bool {
+	select {
+	case <-g.lock.Lost():
+		return true
+	default:
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lost
+}
+
+func (g *lockGuard) lostError() error {
+	return fmt.Errorf("%w: %w", ErrInstanceLockLost, g.lock.Err())
+}
+
+func (app *App) validate() error {
+	switch {
+	case app.server == nil:
+		return fmt.Errorf("server dependency is required: use WithServer() to inject it")
+	case app.log == nil:
+		return fmt.Errorf("logger dependency is required: use WithLog() to inject it")
+	case app.observability == nil:
+		return fmt.Errorf("observability dependency is required: use WithObservability() to inject it")
+	case app.acquireLock == nil:
+		return fmt.Errorf("instance lock dependency is required: use WithInstanceLock() to inject it")
+	case app.newTelegram == nil:
+		return fmt.Errorf("telegram dependency is required: use WithTelegram() to inject it")
+	}
+	if app.now == nil {
+		app.now = time.Now
+	}
+	return nil
+}
+
+// stopper tears down what Run started, in reverse order, under one
+// deadline. Each step only gets the time left by the previous ones.
+type stopper struct {
+	app         *App
+	lock        InstanceLock
+	guard       *lockGuard
+	client      TelegramClient
+	login       *service.LoginService
+	httpStarted bool
+}
+
+// stop runs the shutdown and returns cause joined with the step errors.
+func (s *stopper) stop(ctx context.Context, cause error) error {
+	app := s.app
 	app.ready.Store(false)
-
-	// ctx is already cancelled, so the shutdown deadline needs a fresh context.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), app.config.Server.ShutdownTimeout)
+	deadline := time.Now().Add(app.config.Server.ShutdownTimeout)
+	if app.deadline != nil {
+		deadline = app.deadline()
+	}
+	// ctx may already be cancelled: the shutdown needs a fresh context.
+	sctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 
-	app.log.Info("Starting graceful server shutdown", "timeout", app.config.Server.ShutdownTimeout)
-	if err := app.server.Stop(shutdownCtx); err != nil {
-		app.log.Error("Error during server shutdown", "error", err)
-		return err
+	errs := []error{cause}
+	clientDown := false
+	if s.client != nil && s.guard.isLost() {
+		// The lock is gone: finish the client before anything else, within
+		// a short bound.
+		lctx, lcancel := context.WithTimeout(sctx, lockLostShutdownTimeout)
+		if err := s.client.Shutdown(lctx); err != nil {
+			app.log.Error("Error stopping the Telegram client after losing the lock", service.LogError(err))
+			errs = append(errs, fmt.Errorf("stopping the Telegram client: %w", err))
+		}
+		lcancel()
+		clientDown = true
 	}
-
-	app.log.Info("Server shut down gracefully")
-	return nil
+	if s.httpStarted {
+		app.log.Info("Starting graceful server shutdown", "deadline", deadline)
+		if err := app.server.Stop(sctx); err != nil {
+			app.log.Error("Error during server shutdown", "error", err)
+			errs = append(errs, fmt.Errorf("stopping the HTTP server: %w", err))
+		} else {
+			app.log.Info("Server shut down gracefully")
+		}
+	}
+	if s.login != nil {
+		if err := s.login.Shutdown(sctx); err != nil {
+			app.log.Error("Error cancelling login steps", "error", err)
+			errs = append(errs, err)
+		}
+	}
+	if s.client != nil && !clientDown {
+		if err := s.client.Shutdown(sctx); err != nil {
+			app.log.Error("Error stopping the Telegram client", service.LogError(err))
+			errs = append(errs, fmt.Errorf("stopping the Telegram client: %w", err))
+		} else {
+			app.log.Info("Telegram client stopped")
+		}
+	}
+	if err := s.lock.Release(sctx); err != nil {
+		select {
+		case <-s.lock.Lost():
+			// Expected: the lock was already gone.
+			app.log.Warn("Instance lock was not released: it was already lost", "error", err)
+		default:
+			app.log.Error("Error releasing the instance lock", "error", err)
+			errs = append(errs, fmt.Errorf("releasing the instance lock: %w", err))
+		}
+	} else {
+		app.log.Info("Instance lock released")
+	}
+	// A loss at any point, even during this shutdown, is reported.
+	if s.guard.isLost() && !errors.Is(errors.Join(errs...), ErrInstanceLockLost) {
+		errs = append(errs, s.guard.lostError())
+	}
+	return errors.Join(errs...)
 }

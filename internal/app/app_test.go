@@ -45,6 +45,12 @@ func testConfig(t *testing.T) *config.Config {
 			Issuer:     "test",
 			TokenTTL:   time.Minute,
 		},
+		Telegram: config.TelegramConfig{
+			StartTimeout:      time.Second,
+			LoginCodeExpiry:   time.Minute,
+			LoginCodeInterval: time.Minute,
+			LoginMaxAttempts:  3,
+		},
 	}
 }
 
@@ -68,11 +74,11 @@ func TestRunServesProbesAndShutsDownOnCancel(t *testing.T) {
 	tp := sdktrace.NewTracerProvider()
 	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
 
-	a := app.NewApp(cfg).
+	a := newFakeTelegram().install(app.NewApp(cfg).
 		WithServer(srv).
 		WithLog(log).
 		WithObservability(&observability.ObservabilityInst{Trace: tp, MeterProvider: metricnoop.NewMeterProvider()}).
-		WithBasePath("/api/v1")
+		WithBasePath("/api/v1"))
 
 	if a.Ready() {
 		t.Fatal("Ready() = true before Run")
@@ -82,14 +88,7 @@ func TestRunServesProbesAndShutsDownOnCancel(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- a.Run(ctx) }()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for !a.Ready() {
-		if time.Now().After(deadline) {
-			cancel()
-			t.Fatal("app did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitStarted(t, a, done)
 
 	base := "http://" + srv.Addr().String()
 	for _, path := range []string{"/livez", "/readyz", "/api/v1/health"} {
@@ -122,7 +121,7 @@ func startApp(t *testing.T, cfg *config.Config, obs *observability.Observability
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv := (&server.HTTPServerConfig{Address: "127.0.0.1", Port: 0, ReadHeaderTimeout: time.Second, Log: log}).New()
-	a := app.NewApp(cfg).WithServer(srv).WithLog(log).WithObservability(obs).WithBasePath("/api/v1")
+	a := newFakeTelegram().install(app.NewApp(cfg).WithServer(srv).WithLog(log).WithObservability(obs).WithBasePath("/api/v1"))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -134,14 +133,21 @@ func startApp(t *testing.T, cfg *config.Config, obs *observability.Observability
 		}
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for !a.Ready() {
-		if time.Now().After(deadline) {
-			t.Fatal("app did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitStarted(t, a, done)
 	return "http://" + srv.Addr().String()
+}
+
+// waitStarted waits until the app serves, failing if Run returns first.
+func waitStarted(t *testing.T, a *app.App, done chan error) {
+	t.Helper()
+	select {
+	case <-a.Started():
+	case err := <-done:
+		done <- err // for the cleanup that waits for Run
+		t.Fatalf("Run() returned before serving: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("app did not become ready")
+	}
 }
 
 func TestRunInstrumentsRequests(t *testing.T) {
@@ -237,5 +243,15 @@ func TestRunServesMetricsOnlyWithHandler(t *testing.T) {
 func TestRunRequiresDependencies(t *testing.T) {
 	if err := app.NewApp(testConfig(t)).Run(context.Background()); err == nil {
 		t.Fatal("Run() without server = nil error, want error")
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := (&server.HTTPServerConfig{Address: "127.0.0.1", ReadHeaderTimeout: time.Second, Log: log}).New()
+	obs := &observability.ObservabilityInst{Trace: tracenoop.NewTracerProvider(), MeterProvider: metricnoop.NewMeterProvider()}
+	base := func() *app.App { return app.NewApp(testConfig(t)).WithServer(srv).WithLog(log).WithObservability(obs) }
+	if err := base().WithTelegram(func(app.InstanceLock) (app.TelegramClient, error) { return nil, nil }).Run(context.Background()); err == nil {
+		t.Error("Run() without an instance lock = nil error, want error")
+	}
+	if err := base().WithInstanceLock(func(context.Context) (app.InstanceLock, error) { return nil, nil }).Run(context.Background()); err == nil {
+		t.Error("Run() without a Telegram factory = nil error, want error")
 	}
 }

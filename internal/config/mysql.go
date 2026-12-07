@@ -43,8 +43,8 @@ const (
 // SessionKeySize is the length of the decoded session encryption key.
 const SessionKeySize = 32
 
-// MySQLConfig configures the MySQL connection pool. MySQL is optional for
-// now: without a DSN it is disabled.
+// MySQLConfig configures the MySQL connection pool. MySQL is required: it
+// holds the Telegram session and the single-instance lock.
 type MySQLConfig struct {
 	// DSN is the go-sql-driver/mysql data source name. It contains the
 	// password: never log it (it prints as [REDACTED]).
@@ -67,9 +67,6 @@ type MySQLConfig struct {
 	LockCheckTimeout  time.Duration
 }
 
-// Enabled reports whether a DSN is configured.
-func (m *MySQLConfig) Enabled() bool { return m.DSN.IsSet() }
-
 // SessionConfig holds the key that encrypts the Telegram session at rest.
 type SessionConfig struct {
 	// Key is the decoded 32-byte key, or unset.
@@ -86,6 +83,8 @@ type SessionConfig struct {
 func (m *MySQLConfig) resolve() (warnings []string, err error) {
 	var errs []error
 	switch {
+	case !m.DSN.IsSet() && m.DSNFile == "":
+		errs = append(errs, errors.New("MySQL DSN is required: set -mysql-dsn-file or APP_MYSQL_DSN_FILE (or -mysql-dsn / APP_MYSQL_DSN)"))
 	case m.DSN.IsSet() && m.DSNFile != "":
 		errs = append(errs, errors.New("set only one of -mysql-dsn and -mysql-dsn-file"))
 	case m.DSNFile != "":
@@ -121,10 +120,9 @@ func (m *MySQLConfig) resolve() (warnings []string, err error) {
 	return warnings, errors.Join(errs...)
 }
 
-// resolve reads and decodes the session key. required is true when MySQL is
-// enabled, since the session store cannot work without a key. It returns
+// resolve reads and decodes the session key, which is required. It returns
 // warnings that do not stop the service.
-func (s *SessionConfig) resolve(required bool) (warnings []string, err error) {
+func (s *SessionConfig) resolve() (warnings []string, err error) {
 	// fmt prints unexported fields without calling their methods, so the
 	// encoded key must not stay in the struct once it has been read.
 	given := s.encoded
@@ -148,10 +146,7 @@ func (s *SessionConfig) resolve(required bool) (warnings []string, err error) {
 	}
 
 	if encoded == "" {
-		if required {
-			return warnings, errors.New("session key is required when MySQL is enabled: set -session-key-file or APP_SESSION_KEY_FILE (or -session-key / APP_SESSION_KEY)")
-		}
-		return warnings, nil
+		return warnings, errors.New("session key is required: set -session-key-file or APP_SESSION_KEY_FILE (or -session-key / APP_SESSION_KEY)")
 	}
 	// The decoding error is dropped: it is generic, but nothing derived from
 	// the key belongs in an error.
