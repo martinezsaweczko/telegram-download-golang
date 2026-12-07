@@ -45,7 +45,7 @@ Dependencies point inward: `internal/service` owns the interfaces, and adapters 
 
 ## Commands
 
-Use the Go version from `go.mod` and `.go-version` (1.26.11). If your version manager lacks it, `GOTOOLCHAIN=go1.26.11` makes a newer Go download and use it.
+Use the Go version from `go.mod` and `.go-version` (1.27.4). If your version manager lacks it, `GOTOOLCHAIN=go1.27.4` makes a newer Go download and use it.
 
 | Command | What it does |
 | --- | --- |

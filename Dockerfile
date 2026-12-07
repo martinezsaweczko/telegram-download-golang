@@ -17,8 +17,8 @@
 
 # Keep in line with the go directive in go.mod and .go-version. Pinned to the
 # exact patch: the golang image sets GOTOOLCHAIN=local, so a cached floating
-# 1.26 tag older than the go directive would fail the build.
-ARG GO_VERSION=1.26.11
+# 1.27 tag older than the go directive would fail the build.
+ARG GO_VERSION=1.27.4
 
 FROM golang:${GO_VERSION}-alpine AS builder
 WORKDIR /src
