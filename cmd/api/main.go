@@ -2,9 +2,9 @@
 // and its APP_ environment variable.
 package main
 
-// @title           Go API Template
+// @title           Telegram Download Golang
 // @version         1.0
-// @description     Production-ready Go API template.
+// @description     Downloads PDFs and other files from Telegram channels.
 
 // @license.name  MIT
 // @license.url   https://opensource.org/licenses/MIT
@@ -26,12 +26,12 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/martinezsaweczko/go-api-template/docs"
-	"github.com/martinezsaweczko/go-api-template/internal/app"
-	"github.com/martinezsaweczko/go-api-template/internal/config"
-	"github.com/martinezsaweczko/go-api-template/internal/model"
-	"github.com/martinezsaweczko/go-api-template/internal/observability"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/server"
+	"github.com/martinezsaweczko/telegram-download-golang/docs"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/server"
 )
 
 // Buildinfo variables set via LDFlags in the Makefile

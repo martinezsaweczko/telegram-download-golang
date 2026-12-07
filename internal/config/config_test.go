@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/martinezsaweczko/go-api-template/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
 )
 
 // writeKeys writes a fresh RSA key pair to a temporary directory and returns
@@ -84,7 +84,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"cors origins", len(cfg.Server.CORSAllowedOrigins), 0},
 		{"log level", cfg.Log.Level, "info"},
 		{"log file", cfg.Log.FilePath, config.LogStdout},
-		{"service name", cfg.Observability.ServiceName, "go-api-template"},
+		{"service name", cfg.Observability.ServiceName, "telegram-download-golang"},
 		{"otlp endpoint", cfg.Observability.OTLPEndpoint, ""},
 		{"metrics path", cfg.Observability.MetricsPath, "/metrics"},
 		{"jwt issuer", cfg.JWT.Issuer, config.DefaultJWTIssuer},

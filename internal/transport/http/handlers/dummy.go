@@ -7,10 +7,10 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/martinezsaweczko/go-api-template/internal/config"
-	"github.com/martinezsaweczko/go-api-template/internal/model"
-	"github.com/martinezsaweczko/go-api-template/internal/observability"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/middleware"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 )
 
 // DummyBusinessLogicHandlerConfig holds dependencies for the dummy business logic handler
@@ -34,7 +34,7 @@ func (d *DummyBusinessLogicHandlerConfig) NewDummyBusinessLogicHandler() *DummyB
 	return &DummyBusinessLogicHandler{
 		log:      d.Log,
 		cfg:      d.Cfg,
-		tracer:   d.Observability.Trace.Tracer("github.com/martinezsaweczko/go-api-template/internal/transport/http/handlers"),
+		tracer:   d.Observability.Trace.Tracer("github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/handlers"),
 		basePath: d.BasePath,
 	}
 }

@@ -2,7 +2,7 @@
 # Container images are published by .github/workflows/docker.yml, not here.
 version: 2
 
-project_name: go-api-template
+project_name: telegram-download-golang
 
 before:
   hooks:
@@ -11,7 +11,7 @@ before:
 builds:
   - id: api
     main: ./cmd/api
-    binary: go-api-template
+    binary: telegram-download-golang
     env:
       - CGO_ENABLED=0
     flags:

@@ -70,7 +70,7 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/martinezsaweczko/go-api-template
+        - github.com/martinezsaweczko/telegram-download-golang
   exclusions:
     generated: lax
     paths:

@@ -13,7 +13,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.39.0"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/martinezsaweczko/go-api-template/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
 )
 
 func TestNewResourceDescribesService(t *testing.T) {

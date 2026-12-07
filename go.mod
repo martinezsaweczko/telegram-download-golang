@@ -1,4 +1,4 @@
-module github.com/martinezsaweczko/go-api-template
+module github.com/martinezsaweczko/telegram-download-golang
 
 go 1.26.10
 

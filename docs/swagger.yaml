@@ -43,11 +43,11 @@ definitions:
     type: object
 info:
   contact: {}
-  description: Production-ready Go API template.
+  description: Downloads PDFs and other files from Telegram channels.
   license:
     name: MIT
     url: https://opensource.org/licenses/MIT
-  title: Go API Template
+  title: Telegram Download Golang
   version: "1.0"
 paths:
   /dummyBusinessLogic:

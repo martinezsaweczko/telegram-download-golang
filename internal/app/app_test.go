@@ -18,10 +18,10 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
-	"github.com/martinezsaweczko/go-api-template/internal/app"
-	"github.com/martinezsaweczko/go-api-template/internal/config"
-	"github.com/martinezsaweczko/go-api-template/internal/observability"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/server"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/server"
 )
 
 func testConfig(t *testing.T) *config.Config {

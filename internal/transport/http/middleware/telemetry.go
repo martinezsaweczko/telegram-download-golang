@@ -21,7 +21,7 @@ import (
 // unknown paths cannot inflate metric cardinality.
 const UnmatchedRoute = "unmatched"
 
-const instrumentationName = "github.com/martinezsaweczko/go-api-template/internal/transport/http/middleware"
+const instrumentationName = "github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 
 // durationBuckets are the semantic-convention boundaries (seconds) for
 // http.server.request.duration.

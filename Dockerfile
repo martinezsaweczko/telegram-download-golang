@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 
-# Build:  make docker-build   (or docker build --build-arg VERSION=v1.0.0 -t go-api-template .)
+# Build:  make docker-build   (or docker build --build-arg VERSION=v1.0.0 -t telegram-download-golang .)
 #
 # Run (keys are never baked into the image; mount them read-only):
 #   docker run --rm -p 8080:8080 \
 #     -v "$PWD/keys:/app/keys:ro" \
-#     go-api-template:<version>
+#     telegram-download-golang:<version>
 #
 # The JWT key paths default to keys/private.pem and keys/public.pem relative
 # to the working directory /app. Point them elsewhere (for example at a
@@ -32,7 +32,7 @@ COPY . .
 # Same build metadata as the Makefile LDFLAGS.
 ARG VERSION=dev
 ARG BUILD_TIME=unknown
-ARG APP_NAME=go-api-template
+ARG APP_NAME=telegram-download-golang
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath \

@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	testIssuer   = "go-api-template"
-	testAudience = "go-api-template-clients"
+	testIssuer   = "telegram-download-golang"
+	testAudience = "telegram-download-golang-clients"
 )
 
 func newTestKey(t *testing.T) *rsa.PrivateKey {

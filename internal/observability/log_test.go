@@ -9,7 +9,7 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/martinezsaweczko/go-api-template/internal/observability"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
 )
 
 func decodeLine(t *testing.T, b *bytes.Buffer) map[string]any {

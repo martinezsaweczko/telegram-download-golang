@@ -2,7 +2,7 @@
 # Set LDFlags for versioning and build information
 VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
 BUILD_TIME := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
-APP_NAME := go-api-template
+APP_NAME := telegram-download-golang
 LDFLAGS := -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X main.appName=$(APP_NAME)
 
 # golangci-lint version used when the binary is not installed.
@@ -19,7 +19,7 @@ GOVULNCHECK_VERSION ?= v1.9.0
 # Set FORCE=1 to overwrite existing signing keys with `make keys`.
 FORCE ?= 0
 
-.PHONY: all build run test test-init check fmt lint release-check vulncheck swagger docker-build clean clean-swagger keys clean-keys
+.PHONY: all build run test check fmt lint release-check vulncheck swagger docker-build clean clean-swagger keys clean-keys
 
 all: check test build
 
@@ -34,10 +34,6 @@ run: build
 ## test: run the test suite with the race detector
 test:
 	go test -race -count=1 ./...
-
-## test-init: test scripts/init.sh in throwaway copies of the repository
-test-init:
-	bash scripts/init_test.sh
 
 ## check: non-mutating checks (formatting, vet, module tidiness)
 check:

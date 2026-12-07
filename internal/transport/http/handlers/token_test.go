@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/martinezsaweczko/go-api-template/internal/model"
-	"github.com/martinezsaweczko/go-api-template/internal/service"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/handlers"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/middleware"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/handlers"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 )
 
 func newTestJWTService(t *testing.T) *service.JWTService {
@@ -25,7 +25,7 @@ func newTestJWTService(t *testing.T) *service.JWTService {
 	svc, err := service.NewJWTService(service.JWTServiceConfig{
 		PrivateKey: key,
 		PublicKey:  &key.PublicKey,
-		Issuer:     "go-api-template",
+		Issuer:     "telegram-download-golang",
 		TTL:        time.Hour,
 		Log:        discardLogger(),
 	})

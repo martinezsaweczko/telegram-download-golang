@@ -5,10 +5,10 @@ import (
 
 	httpSwagger "github.com/swaggo/http-swagger"
 
-	_ "github.com/martinezsaweczko/go-api-template/docs" // This is required to serve swagger docs, it registers the swagger files with the httpSwagger handler
-	"github.com/martinezsaweczko/go-api-template/internal/service"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/handlers"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/middleware"
+	_ "github.com/martinezsaweczko/telegram-download-golang/docs" // This is required to serve swagger docs, it registers the swagger files with the httpSwagger handler
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/handlers"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 )
 
 // initHandlers initializes all HTTP handlers and registers them with the server

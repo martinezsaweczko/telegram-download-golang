@@ -5,7 +5,7 @@ package handlers
 import (
 	"net/http"
 
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/middleware"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 )
 
 // Router is the route registration surface handlers need from the server.

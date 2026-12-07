@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/martinezsaweczko/go-api-template/internal/config"
-	"github.com/martinezsaweczko/go-api-template/internal/model"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/middleware"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 )
 
 // HealthHandlerConfig holds dependencies for the health handler

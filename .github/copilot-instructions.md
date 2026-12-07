@@ -1,16 +1,16 @@
 # Copilot instructions
 
-Follow [`AGENTS.md`](../AGENTS.md) at the repository root: it is the single source of truth for layout, commands, conventions and the step-by-step guide to adding an endpoint. Copilot cannot import files, so the most important rules are repeated here.
+Follow [`AGENTS.md`](../AGENTS.md) at the repository root: it is the single source of truth for the project's decisions, layout, commands, conventions, Telegram rules and the step-by-step guide to adding an endpoint. Copilot cannot import files, so the most important rules are repeated here.
 
 ## Key rules
 
-1. Use stdlib `net/http` routing with Go 1.22 method patterns (`"GET /api/v1/version"`); no router frameworks.
+1. Use stdlib `net/http` routing with Go 1.22 method patterns (`"GET /api/v1/version"`); no router frameworks. Register routes in `internal/app/handlers.go`; every login, channel, job and file route takes the authorization middleware.
 2. Inject dependencies through constructor config structs; no globals or package-level mutable state.
-3. Propagate `r.Context()` through every call and log with `slog` `*Context` methods (`InfoContext`, `ErrorContext`).
-4. Wrap errors with `fmt.Errorf("...: %w", err)`; never ignore them.
-5. Write JSON responses with the `writeJSON` helper in `internal/transport/http/handlers/json.go`.
-6. New settings go in `internal/config`: a flag, a default and validation; each flag maps to an `APP_` env var (flag > env > default).
-7. Register routes in `internal/app/handlers.go`; protected routes take the authorization middleware.
-8. Do not add per-handler request metrics: `middleware.Metrics` already records them for every route.
-9. Never edit `docs/` by hand (run `make swagger`), never commit `keys/` or secrets, and never enable the dev-only token endpoint (`-jwt-dev-token-endpoint`) by default.
-10. Write table-driven tests with `httptest` and throwaway keys in `t.TempDir()`; `make check lint test` must pass. Use Conventional Commits.
+3. Propagate `r.Context()` through every call and log with `slog` `*Context` methods. Telegram work runs in background jobs: endpoints return `202 Accepted` with an ID to poll.
+4. Wrap errors with `fmt.Errorf("...: %w", err)`; never ignore them. Write JSON with the `writeJSON` helper.
+5. Only `internal/telegram` imports `github.com/gotd/td`, and only `internal/repository/mysql` imports SQL drivers. Services own the interfaces.
+6. Never download protected content: skip when `channel.noforwards` or `message.noforwards` is set and record why. No bypass.
+7. The Telegram session, login codes, 2FA passwords and `api_hash` are secrets: never log, return or commit them. Only one process may use the session.
+8. Write files to a temporary file on the same mount, verify them, then rename. Sanitize Telegram file names and keep paths inside the storage root.
+9. New settings go in `internal/config` with a flag, a default and validation; each maps to an `APP_` env var. Never edit `docs/` by hand, add per-handler request metrics, or enable `-jwt-dev-token-endpoint` by default.
+10. Write table-driven tests. Unit tests use no network and no real accounts; integration tests use a MySQL container. `make check lint test` must pass. Use Conventional Commits.

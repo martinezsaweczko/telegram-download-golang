@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/middleware"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 )
 
 // HTTPServerConfig configures an HTTPServer. Port 0 binds an ephemeral port.

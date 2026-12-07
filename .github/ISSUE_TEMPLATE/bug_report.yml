@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thanks for taking the time to report a bug.
-        **Security vulnerabilities must not be reported here.** See the [security policy](https://github.com/martinezsaweczko/go-api-template/security/policy).
+        **Security vulnerabilities must not be reported here.** See the [security policy](https://github.com/martinezsaweczko/telegram-download-golang/security/policy).
   - type: textarea
     id: description
     attributes:

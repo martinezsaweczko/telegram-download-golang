@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve this template. This guide gets you from clone to pull request.
+Thanks for helping improve this service. This guide gets you from clone to pull request.
 
 ## Quick path
 
@@ -24,9 +24,9 @@ Thanks for helping improve this template. This guide gets you from clone to pull
 - **Branches:** `<type>/<short-description>`, for example `feat/user-endpoint` or `fix/token-expiry`.
 - **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`). The release changelog is generated from them.
 - **Tests:** keep tests in the same commit as the behavior they cover.
-- **Checks:** run `make check lint test` before pushing. CI runs the same checks plus `govulncheck`, a swagger drift check, the init script test and a Docker build.
+- **Checks:** run `make check lint test` before pushing. CI runs the same checks plus `govulncheck`, a swagger drift check and a Docker build.
 - **Release config:** when you change `.goreleaser.yaml`, run `make release-check` (it falls back to `go run`, which needs network).
-- **Bootstrap script:** when you change `scripts/init.sh` or `scripts/init_test.sh`, run `make test-init` (CI runs it too).
+- **Telegram:** automated tests never use a real Telegram account or the production MySQL. Read the Telegram rules in [`AGENTS.md`](AGENTS.md) before touching login, sessions or downloads.
 - **Pull requests:** fill in the template and link the related issue.
 
 ## Adding an endpoint

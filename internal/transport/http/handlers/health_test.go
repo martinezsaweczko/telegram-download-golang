@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/handlers"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/handlers"
 )
 
 func TestHealthProbes(t *testing.T) {

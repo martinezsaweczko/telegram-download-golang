@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/martinezsaweczko/go-api-template/internal/service"
-	"github.com/martinezsaweczko/go-api-template/internal/transport/http/middleware"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 )
 
 func discardLogger() *slog.Logger {

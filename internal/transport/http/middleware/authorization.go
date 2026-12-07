@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/martinezsaweczko/go-api-template/internal/service"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
 )
 
 type claimsKey struct{}

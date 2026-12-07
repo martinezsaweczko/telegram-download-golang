@@ -11,7 +11,7 @@ import (
 
 const (
 	// DefaultJWTIssuer is the issuer set on and required from tokens when none is configured.
-	DefaultJWTIssuer = "go-api-template"
+	DefaultJWTIssuer = "telegram-download-golang"
 	// DefaultJWTTokenTTL is the lifetime of issued tokens when none is configured.
 	DefaultJWTTokenTTL = time.Hour
 )

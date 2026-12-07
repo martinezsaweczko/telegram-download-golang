@@ -8,7 +8,7 @@ Instructions for AI coding agents working in this repository. This file is the s
 
 - Module: `github.com/martinezsaweczko/telegram-download-golang`
 - Base: [go-api-template](https://github.com/martinezsaweczko/go-api-template) at `ba505a7`. Follow its patterns; deviate only where this file says so.
-- Status: **not scaffolded yet**. Items marked _(planned)_ do not exist, and neither does anything from the template until scaffolding is done. Remove the mark in the change that adds them.
+- Status: scaffolded from the template; no Telegram functionality yet. Items marked _(planned)_ do not exist. Remove the mark in the change that adds them.
 
 ## Decisions
 
@@ -45,7 +45,7 @@ Dependencies point inward: `internal/service` owns the interfaces, and adapters 
 
 ## Commands
 
-Use the Go version from `go.mod` (the template pins 1.26.10).
+Use the Go version from `go.mod` and `.go-version` (1.26.10). If your version manager lacks it, `GOTOOLCHAIN=go1.26.10` makes a newer Go download and use it.
 
 | Command | What it does |
 | --- | --- |
@@ -173,15 +173,7 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 
 - gotd: sessions dial static DC addresses ([#1871](https://github.com/gotd/td/issues/1871)), slow links are declared dead ([#1861](https://github.com/gotd/td/issues/1861)), clock skew hangs ([#1856](https://github.com/gotd/td/issues/1856), keep NTP running). Reported by research, not reproduced here.
 - Unverified until a spike: real throughput, hash availability for every file, login on Telegram's test servers.
-- Template: `swag` is 1.16.6 in `go.mod` and 1.16.4 in CI. Align them when scaffolding.
-
-## Scaffolding (one time)
-
-1. Copy the template at `ba505a7`, keeping this `AGENTS.md` and `CLAUDE.md`.
-2. `git init`, commit (with the user's approval), then run `scripts/init.sh github.com/martinezsaweczko/telegram-download-golang telegram-download-golang martinezsaweczko`. It rewrites mentions of the template, including in this file: check the diff and restore the link in "Project".
-3. Delete `scripts/init.sh`, `scripts/init_test.sh`, the `test-init` target and its CI job.
-4. Update `.github/copilot-instructions.md` to match this file.
-5. Verify with `make check lint test`, then delete this section.
+- The `swag` CLI (v1.16.4, in CI and CONTRIBUTING) and the `swag` library in `go.mod` are versioned separately. Change the CLI pin in both places together.
 
 ## Commits and pull requests
 

@@ -25,7 +25,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
-	"github.com/martinezsaweczko/go-api-template/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
 )
 
 // ObservabilityInst holds the providers the HTTP layer instruments with.

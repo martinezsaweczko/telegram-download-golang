@@ -1,8 +1,8 @@
 {
     "swagger": "2.0",
     "info": {
-        "description": "Production-ready Go API template.",
-        "title": "Go API Template",
+        "description": "Downloads PDFs and other files from Telegram channels.",
+        "title": "Telegram Download Golang",
         "contact": {},
         "license": {
             "name": "MIT",

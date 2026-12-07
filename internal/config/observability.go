@@ -7,7 +7,7 @@ import (
 
 const (
 	// DefaultServiceName is the service.name reported when none is configured.
-	DefaultServiceName = "go-api-template"
+	DefaultServiceName = "telegram-download-golang"
 	// DefaultMetricsPath is the path serving Prometheus metrics.
 	DefaultMetricsPath = "/metrics"
 )
