@@ -101,17 +101,18 @@ type App struct {
 	log           *slog.Logger
 	observability *observability.ObservabilityInst
 	handlers      *Handlers
-	jwtService    *service.JWTService
-	buildInfo     model.BuildInfo
-	basePath      string
-	acquireLock   LockAcquirer
-	newTelegram   TelegramFactory
-	login         *service.LoginService
-	now           func() time.Time
-	deadline      func() time.Time
-	ready         atomic.Bool
-	readyCh       chan struct{}
-	readyOnce     sync.Once
+	// jwtService is nil when authentication is disabled.
+	jwtService  *service.JWTService
+	buildInfo   model.BuildInfo
+	basePath    string
+	acquireLock LockAcquirer
+	newTelegram TelegramFactory
+	login       *service.LoginService
+	now         func() time.Time
+	deadline    func() time.Time
+	ready       atomic.Bool
+	readyCh     chan struct{}
+	readyOnce   sync.Once
 }
 
 // NewApp creates an App for cfg. Inject its dependencies with the With*
@@ -379,6 +380,8 @@ func (app *App) validate() error {
 		return fmt.Errorf("instance lock dependency is required: use WithInstanceLock() to inject it")
 	case app.newTelegram == nil:
 		return fmt.Errorf("telegram dependency is required: use WithTelegram() to inject it")
+	case app.config.Auth.Disabled && app.config.JWT.DevTokenEndpoint:
+		return config.ErrAuthDisabledWithDevToken
 	}
 	if app.now == nil {
 		app.now = time.Now

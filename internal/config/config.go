@@ -25,6 +25,7 @@ type Config struct {
 	Server        ServerConfig
 	Log           LogConfig
 	Observability ObservabilityConfig
+	Auth          AuthConfig
 	JWT           JWTConfig
 	MySQL         MySQLConfig
 	Session       SessionConfig
@@ -102,6 +103,9 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.StringVar(&cfg.Observability.ServiceName, "service-name", DefaultServiceName, "service.name reported in traces and metrics")
 	fs.StringVar(&cfg.Observability.OTLPEndpoint, "otel-endpoint", "", "OTLP gRPC trace endpoint as host:port (empty disables tracing export)")
 	fs.StringVar(&cfg.Observability.MetricsPath, "metrics-path", DefaultMetricsPath, "Prometheus metrics path (empty disables metrics)")
+
+	// Authentication
+	fs.BoolVar(&cfg.Auth.Disabled, "auth-disabled", false, "Serve every API route without authentication and load no JWT keys (internal networks only)")
 
 	// JWT
 	fs.StringVar(&cfg.JWT.PublicKeyPath, "jwt-public-key-path", "keys/public.pem", "Path to the JWT RSA public key")
@@ -204,8 +208,13 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 	if err := cfg.Observability.validate(); err != nil {
 		errs = append(errs, err)
 	}
-	if err := cfg.JWT.LoadKeys(); err != nil {
+	if err := cfg.Auth.validate(&cfg.JWT); err != nil {
 		errs = append(errs, err)
+	}
+	if !cfg.Auth.Disabled {
+		if err := cfg.JWT.LoadKeys(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	warnings, err := cfg.MySQL.resolve()
 	cfg.Warnings = append(cfg.Warnings, warnings...)

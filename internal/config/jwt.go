@@ -4,6 +4,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -15,6 +16,24 @@ const (
 	// DefaultJWTTokenTTL is the lifetime of issued tokens when none is configured.
 	DefaultJWTTokenTTL = time.Hour
 )
+
+// AuthConfig selects whether API routes require a JWT.
+type AuthConfig struct {
+	// Disabled serves every route without authentication. The JWT keys are
+	// then neither validated nor loaded, and no JWT service exists.
+	Disabled bool
+}
+
+// ErrAuthDisabledWithDevToken reports that the development token endpoint
+// was enabled together with disabled authentication.
+var ErrAuthDisabledWithDevToken = errors.New("-auth-disabled (APP_AUTH_DISABLED) cannot be combined with -jwt-dev-token-endpoint (APP_JWT_DEV_TOKEN_ENDPOINT): with authentication disabled there are no keys to sign tokens with")
+
+func (a *AuthConfig) validate(j *JWTConfig) error {
+	if a.Disabled && j.DevTokenEndpoint {
+		return ErrAuthDisabledWithDevToken
+	}
+	return nil
+}
 
 // JWTConfig holds the JWT signing keys and token claims settings.
 type JWTConfig struct {

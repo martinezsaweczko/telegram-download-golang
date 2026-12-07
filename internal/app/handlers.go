@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"net/http"
 
 	httpSwagger "github.com/swaggo/http-swagger"
 
@@ -56,6 +57,19 @@ func (app *App) initHandlers() error {
 		BasePath:      app.basePath,
 	}).NewDummyBusinessLogicHandler()
 
+	// The Telegram login and status endpoints drive the login service.
+	app.handlers.telegramHandler = (&handlers.TelegramHandlerConfig{
+		Log:      app.log,
+		Login:    app.login,
+		BasePath: app.basePath,
+	}).NewTelegramHandler()
+
+	// With authentication disabled there are no keys, no JWT service and no
+	// token handler; validate rejects the development token endpoint then.
+	if app.config.Auth.Disabled {
+		return nil
+	}
+
 	// Initialize the JWT service once; it is shared by the token handler and the authorization middleware
 	app.jwtService, err = service.NewJWTService(service.JWTServiceConfig{
 		PrivateKey: app.config.JWT.PrivateKey,
@@ -70,13 +84,6 @@ func (app *App) initHandlers() error {
 		return fmt.Errorf("failed to initialize JWT service: %w", err)
 	}
 
-	// The Telegram login and status endpoints drive the login service.
-	app.handlers.telegramHandler = (&handlers.TelegramHandlerConfig{
-		Log:      app.log,
-		Login:    app.login,
-		BasePath: app.basePath,
-	}).NewTelegramHandler()
-
 	// Initialize the token handler only when the development token endpoint is enabled
 	if app.config.JWT.DevTokenEndpoint {
 		app.handlers.tokenHandler = (&handlers.TokenHandlerConfig{
@@ -88,6 +95,21 @@ func (app *App) initHandlers() error {
 	}
 
 	return nil
+}
+
+// passThrough is the authorization middleware when authentication is
+// disabled: it serves every request unchanged, with no claims in the context.
+func passThrough(next http.Handler) http.Handler { return next }
+
+// authorization returns the middleware guarding protected routes. It is the
+// only place that depends on whether authentication is disabled.
+func (app *App) authorization() middleware.Middleware {
+	if app.config.Auth.Disabled {
+		app.log.Warn("Authentication disabled: every API route is open to anyone who can reach the listen address; run this service only on an internal network",
+			"address", app.config.Server.Address, "port", app.config.Server.Port)
+		return passThrough
+	}
+	return middleware.AuthorizationMiddleware(app.log, app.jwtService)
 }
 
 // registerRoutes installs the global middleware chain and registers all routes
@@ -119,8 +141,9 @@ func (app *App) registerRoutes() error {
 		middleware.BodyLimit(app.config.Server.MaxBodyBytes),
 	)
 
-	// Create authorization middleware for protected endpoints
-	authorizationMiddleware := middleware.AuthorizationMiddleware(app.log, app.jwtService)
+	// Create authorization middleware for protected endpoints: a JWT check,
+	// or a pass-through when authentication is disabled.
+	authorizationMiddleware := app.authorization()
 
 	switch {
 	case metricsPath == "":

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -224,6 +225,8 @@ func TestRunExitCodes(t *testing.T) {
 		{name: "MySQL is required", wantCode: 1, wantStderr: "MySQL DSN is required"},
 		{name: "Telegram credentials are required", wantCode: 1, wantStderr: "api_id is required"},
 		{name: "help lists Telegram settings", args: []string{"-h"}, wantCode: 0, wantStdout: "APP_TELEGRAM_PHONE_FILE"},
+		{name: "help lists the auth switch", args: []string{"-h"}, wantCode: 0, wantStdout: "APP_AUTH_DISABLED"},
+		{name: "auth disabled with dev token endpoint", args: []string{"-auth-disabled", "-jwt-dev-token-endpoint"}, wantCode: 1, wantStderr: "-auth-disabled"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -238,5 +241,58 @@ func TestRunExitCodes(t *testing.T) {
 				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.wantStderr)
 			}
 		})
+	}
+}
+
+// TestRunWithAuthDisabledNeedsNoKeys boots the binary wiring with
+// authentication disabled and no key files: a protected route answers
+// without a token and the startup warning is logged.
+func TestRunWithAuthDisabledNeedsNoKeys(t *testing.T) {
+	if testing.Short() {
+		t.Skip("boots the full application")
+	}
+	dir := t.TempDir()
+	env := baseEnv(t, dir)
+	env["APP_JWT_PRIVATE_KEY_PATH"] = filepath.Join(dir, "missing", "private.pem")
+	env["APP_JWT_PUBLIC_KEY_PATH"] = filepath.Join(dir, "missing", "public.pem")
+	env["APP_AUTH_DISABLED"] = "true"
+	f := newFakeDeps()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	var stderr strings.Builder
+	go func() { done <- runWith(ctx, nil, lookupFrom(env), io.Discard, &stderr, f.deps()) }()
+
+	select {
+	case <-f.started:
+	case code := <-done:
+		t.Fatalf("run() exited early with %d: %s", code, stderr.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not start")
+	}
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + env["APP_PORT"] + "/api/v1/telegram/status")
+	if err != nil {
+		t.Fatalf("GET status: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /api/v1/telegram/status without a token = %d, want 200", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("run() = %d after cancel, want 0 (stderr %q)", code, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run() did not return after cancel")
+	}
+	logged, _ := os.ReadFile(env["APP_LOG_FILE_PATH"])
+	if !strings.Contains(string(logged), `"level":"WARN","msg":"Authentication disabled`) {
+		t.Errorf("log lacks the auth-disabled warning:\n%s", logged)
 	}
 }

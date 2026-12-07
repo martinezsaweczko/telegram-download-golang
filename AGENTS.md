@@ -176,6 +176,7 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 
 - Never commit `keys/`, `.env`, sessions, downloads, tokens or credentials.
 - JWTs are RS256 only; expiry is always required. `POST /api/v1/token` mints tokens without authentication and exists only with `-jwt-dev-token-endpoint`. A token gives access to the Telegram account through this API, so never enable that endpoint outside local development.
+- The owner currently runs with `-auth-disabled` (`APP_AUTH_DISABLED=true`) on an internal network: no keys, every route open, a warning at each start. Keep the default `false`. Register every new protected route with the middleware from `app.authorization()`, the single switch point, never with a per-route branch.
 - Secrets (`api_hash`, encryption key, MySQL DSN) come from the environment or mounted files. Do not pass them as flags in production: flags show in process lists. Prefer the `*-file` settings over env vars. Secret files are capped at 4 KiB, and a group- or world-readable one loads with a warning (Kubernetes mounts secrets 0644 by default). Wrap secret values in `config.Secret` so they never print.
 
 ## Do not touch

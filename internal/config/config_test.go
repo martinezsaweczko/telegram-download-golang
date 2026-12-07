@@ -114,6 +114,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"jwt issuer", cfg.JWT.Issuer, config.DefaultJWTIssuer},
 		{"jwt ttl", cfg.JWT.TokenTTL, config.DefaultJWTTokenTTL},
 		{"jwt dev endpoint", cfg.JWT.DevTokenEndpoint, false},
+		{"auth disabled", cfg.Auth.Disabled, false},
 	}
 	for _, c := range checks {
 		if !reflect.DeepEqual(c.got, c.want) {
@@ -256,7 +257,7 @@ func TestLoadHelpReturnsErrHelp(t *testing.T) {
 func TestUsageListsEnvironmentVariables(t *testing.T) {
 	var b strings.Builder
 	config.Usage(&b)
-	for _, want := range []string{"-port", "APP_PORT", "-jwt-dev-token-endpoint", "APP_JWT_DEV_TOKEN_ENDPOINT"} {
+	for _, want := range []string{"-port", "APP_PORT", "-jwt-dev-token-endpoint", "APP_JWT_DEV_TOKEN_ENDPOINT", "-auth-disabled", "APP_AUTH_DISABLED"} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("Usage() output does not mention %q", want)
 		}
@@ -295,5 +296,69 @@ func TestOpenLogOutputStdout(t *testing.T) {
 	// Closing the stdout sentinel must not close the process stdout.
 	if err := closeFn(); err != nil {
 		t.Errorf("close = %v, want nil", err)
+	}
+}
+
+func TestLoadAuthDisabled(t *testing.T) {
+	// Key paths that do not exist: with authentication enabled they fail.
+	missing := map[string]string{
+		"APP_JWT_PRIVATE_KEY_PATH": filepath.Join(t.TempDir(), "missing-private.pem"),
+		"APP_JWT_PUBLIC_KEY_PATH":  filepath.Join(t.TempDir(), "missing-public.pem"),
+	}
+	base := withEnv(requiredEnv(t), missing)
+
+	tests := []struct {
+		name         string
+		args         []string
+		env          map[string]string
+		wantErr      []string
+		wantDisabled bool
+	}{
+		{name: "default requires the key files", wantErr: []string{"key file not found"}},
+		{name: "explicit false requires the key files", env: map[string]string{"APP_AUTH_DISABLED": "false"}, wantErr: []string{"key file not found"}},
+		{name: "env var skips the key files", env: map[string]string{"APP_AUTH_DISABLED": "true"}, wantDisabled: true},
+		{name: "flag skips the key files", args: []string{"-auth-disabled"}, wantDisabled: true},
+		{name: "flag false overrides env true", args: []string{"-auth-disabled=false"}, env: map[string]string{"APP_AUTH_DISABLED": "true"}, wantErr: []string{"key file not found"}},
+		{name: "malformed env value", env: map[string]string{"APP_AUTH_DISABLED": "maybe"}, wantErr: []string{"APP_AUTH_DISABLED"}},
+		{
+			name:    "rejects the dev token endpoint",
+			env:     map[string]string{"APP_AUTH_DISABLED": "true", "APP_JWT_DEV_TOKEN_ENDPOINT": "true"},
+			wantErr: []string{"-auth-disabled", "-jwt-dev-token-endpoint"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := config.Load(tt.args, getenvFrom(withEnv(base, tt.env)))
+			if len(tt.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("Load() = %+v, want error containing %q", cfg, tt.wantErr)
+				}
+				for _, want := range tt.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("Load() error = %q, want it to contain %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Auth.Disabled != tt.wantDisabled {
+				t.Errorf("auth disabled = %v, want %v", cfg.Auth.Disabled, tt.wantDisabled)
+			}
+			if cfg.JWT.PrivateKey != nil || cfg.JWT.PublicKey != nil {
+				t.Error("JWT keys were loaded with authentication disabled")
+			}
+		})
+	}
+}
+
+func TestLoadAuthDisabledIgnoresPresentKeys(t *testing.T) {
+	cfg, err := config.Load([]string{"-auth-disabled"}, getenvFrom(requiredEnv(t)))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.JWT.PrivateKey != nil || cfg.JWT.PublicKey != nil {
+		t.Error("JWT keys were loaded with authentication disabled")
 	}
 }

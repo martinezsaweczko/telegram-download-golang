@@ -26,7 +26,7 @@ Built on [`gotd/td`](https://github.com/gotd/td) (pure Go, no cgo) and MySQL 8.4
 
 Use the Go version from [`go.mod`](go.mod) and `.go-version` (1.27.4). If your version manager does not have it, run with `GOTOOLCHAIN=go1.27.4` and Go downloads it.
 
-1. Generate the JWT signing keys (written to the gitignored `keys/`):
+1. Generate the JWT signing keys (written to the gitignored `keys/`), unless you [run without authentication](#running-without-authentication):
 
    ```bash
    make keys
@@ -73,6 +73,12 @@ The login steps return `202 Accepted` at once and run in the background, so a Te
 
 **Login states:** `unauthorized` → `code_requested` → `code_sent` → `signing_in` → `authorized`, or `password_required` → `checking_password` → `authorized`. A wrong code or password returns to the previous step (see `last_error` and `attempts_left`). After too many wrong attempts, when the code expires, or on a Telegram error the state is `failed` with a `failure_reason`; request a new code to start again. A new code is accepted at most once per `-telegram-login-code-interval`, within the hourly and daily caps, while the daily cap of wrong guesses is not reached, and never before a Telegram flood wait ends (`retry_after_seconds`). No code is requested while Telegram reports the account as frozen. If the session cannot be checked at startup (network, flood wait), the service still starts as `unauthorized` and keeps checking in the background. The service never creates accounts: a phone number without one ends in `failed` / `sign_up_required`.
 
+### Running without authentication
+
+`-auth-disabled` (`APP_AUTH_DISABLED=true`) turns authentication off. The JWT key paths are then neither checked nor loaded, so `keys/` is not needed, and every route marked "Bearer JWT" below answers without a token. It cannot be combined with `-jwt-dev-token-endpoint`: the service refuses to start.
+
+Anyone who can reach the listen address then controls the Telegram account through this API. Run it this way only on an internal network that only trusted clients reach; every start logs a warning saying so. For the login example above, start `./build/main -auth-disabled` instead of `-jwt-dev-token-endpoint`, and drop the `TOKEN` and `AUTH` lines and every `-H "$AUTH"`.
+
 ## Repository settings to enable
 
 These live in GitHub settings, not in the code.
@@ -103,6 +109,7 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-service-name` | `APP_SERVICE_NAME` | `telegram-download-golang` | `service.name` reported in traces and metrics |
 | `-otel-endpoint` | `APP_OTEL_ENDPOINT` | empty | OTLP gRPC trace endpoint as `host:port` (empty disables export) |
 | `-metrics-path` | `APP_METRICS_PATH` | `/metrics` | Prometheus metrics path (empty disables metrics) |
+| `-auth-disabled` | `APP_AUTH_DISABLED` | `false` | Serve every API route without a token and load no JWT keys. Internal networks only; see [Running without authentication](#running-without-authentication) |
 | `-jwt-public-key-path` | `APP_JWT_PUBLIC_KEY_PATH` | `keys/public.pem` | JWT RSA public key |
 | `-jwt-private-key-path` | `APP_JWT_PRIVATE_KEY_PATH` | `keys/private.pem` | JWT RSA private key |
 | `-jwt-issuer` | `APP_JWT_ISSUER` | `telegram-download-golang` | Issuer set on and required from tokens |
@@ -151,14 +158,16 @@ MySQL, the session key and the Telegram credentials are required: the service re
 | GET | `/readyz` | none | Readiness probe; `503` until the server is ready. It does not depend on the Telegram login, so a logged-out service still accepts one |
 | GET | `/api/v1/health` | none | Health status with timestamp |
 | GET | `/api/v1/version` | none | Build version, time and app name |
-| GET | `/api/v1/dummyBusinessLogic` | Bearer JWT | Example protected endpoint, to be replaced |
-| GET | `/api/v1/telegram/status` | Bearer JWT | Login state, failure reason, connection state, frozen flag, retry-after and the authorized user's ID and username. Never the phone, code, code hash or password |
-| POST | `/api/v1/telegram/login/code` | Bearer JWT | Request a login code (no body). `202` with the status; `409` while a step runs, when authorized, or when the account is frozen; `429` with `Retry-After` when too soon or over a cap |
-| POST | `/api/v1/telegram/login/code/submit` | Bearer JWT | Body `{"code":"12345"}` (4 to 8 digits). `202` with the status; `400` on a malformed body; `409` when no code is pending |
-| POST | `/api/v1/telegram/login/password` | Bearer JWT | Body `{"password":"..."}` (1 to 256 characters, not trimmed). `202` with the status; `409` when no password is expected |
+| GET | `/api/v1/dummyBusinessLogic` | Bearer JWT¹ | Example protected endpoint, to be replaced |
+| GET | `/api/v1/telegram/status` | Bearer JWT¹ | Login state, failure reason, connection state, frozen flag, retry-after and the authorized user's ID and username. Never the phone, code, code hash or password |
+| POST | `/api/v1/telegram/login/code` | Bearer JWT¹ | Request a login code (no body). `202` with the status; `409` while a step runs, when authorized, or when the account is frozen; `429` with `Retry-After` when too soon or over a cap |
+| POST | `/api/v1/telegram/login/code/submit` | Bearer JWT¹ | Body `{"code":"12345"}` (4 to 8 digits). `202` with the status; `400` on a malformed body; `409` when no code is pending |
+| POST | `/api/v1/telegram/login/password` | Bearer JWT¹ | Body `{"password":"..."}` (1 to 256 characters, not trimmed). `202` with the status; `409` when no password is expected |
 | POST | `/api/v1/token` | none | **Development only**, exists only with `-jwt-dev-token-endpoint` |
 | GET | `/metrics` | none | Prometheus metrics (path set by `-metrics-path`) |
 | GET | `/swagger/` | none | Swagger UI (`/swagger/index.html`) |
+
+¹ None with `-auth-disabled`: see [Running without authentication](#running-without-authentication).
 
 ## Make targets
 
