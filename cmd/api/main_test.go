@@ -108,6 +108,56 @@ func TestRunServesUntilSIGTERM(t *testing.T) {
 	}
 }
 
+// TestRunMySQLFailureHidesSecrets points the DSN at a closed loopback port:
+// startup must fail, log only host, port and database, and never print the
+// password or the session key.
+func TestRunMySQLFailureHidesSecrets(t *testing.T) {
+	const password = "Very-S3cret-Pw"
+	const sessionKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" // base64 of 32 bytes
+	dir := t.TempDir()
+	priv, pub := writeKeyPair(t, dir)
+	logFile := filepath.Join(dir, "app.log")
+	// A 0644 key file loads, with a warning that names it but not its content.
+	keyFile := filepath.Join(dir, "session.key")
+	if err := os.WriteFile(keyFile, []byte(sessionKey+"\n"), 0o644); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+	port := strconv.Itoa(freePort(t))
+	env := map[string]string{
+		"APP_ADDRESS":               "127.0.0.1",
+		"APP_PORT":                  strconv.Itoa(freePort(t)),
+		"APP_LOG_FILE_PATH":         logFile,
+		"APP_METRICS_PATH":          "",
+		"APP_JWT_PRIVATE_KEY_PATH":  priv,
+		"APP_JWT_PUBLIC_KEY_PATH":   pub,
+		"APP_MYSQL_DSN":             "app:" + password + "@tcp(127.0.0.1:" + port + ")/telegram",
+		"APP_SESSION_KEY_FILE":      keyFile,
+		"APP_MYSQL_CONNECT_TIMEOUT": "5s",
+	}
+	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+
+	var stdout, stderr strings.Builder
+	if code := run(nil, lookup, &stdout, &stderr); code != 1 {
+		t.Fatalf("run() = %d, want 1 (stderr %q)", code, stderr.String())
+	}
+	logged, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	for _, want := range []string{`"mysql_enabled":true`, `"mysql_host":"127.0.0.1"`, `"mysql_port":"` + port + `"`, `"mysql_database":"telegram"`, "MySQL", "Configuration warning", keyFile} {
+		if !strings.Contains(string(logged), want) {
+			t.Errorf("log does not contain %s:\n%s", want, logged)
+		}
+	}
+	for name, out := range map[string]string{"log": string(logged), "stdout": stdout.String(), "stderr": stderr.String()} {
+		for _, secret := range []string{password, sessionKey} {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s leaks a secret:\n%s", name, out)
+			}
+		}
+	}
+}
+
 func TestRunExitCodes(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -119,6 +169,8 @@ func TestRunExitCodes(t *testing.T) {
 		{name: "help prints usage", args: []string{"-h"}, wantCode: 0, wantStdout: "APP_PORT"},
 		{name: "unknown flag", args: []string{"-nope"}, wantCode: 1, wantStderr: "Configuration error"},
 		{name: "missing key files", args: []string{"-jwt-public-key-path", "/does/not/exist.pem"}, wantCode: 1, wantStderr: "public key"},
+		{name: "help lists MySQL settings", args: []string{"-h"}, wantCode: 0, wantStdout: "APP_MYSQL_DSN_FILE"},
+		{name: "DSN without session key", args: []string{"-mysql-dsn", "app:pw@tcp(db:3306)/tg"}, wantCode: 1, wantStderr: "session key is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

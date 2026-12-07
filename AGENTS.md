@@ -16,12 +16,15 @@ Instructions for AI coding agents working in this repository. This file is the s
 | --- | --- |
 | Telegram library | `github.com/gotd/td v0.166.1` + `github.com/gotd/contrib v0.26.0`: MIT, pure Go. Runner-up: TDLib, rejected for its native dependency. |
 | Build | `CGO_ENABLED=0`, distroless nonroot image, as in the template. No cgo dependencies. |
-| Database | Existing MySQL 8.4; a throwaway container for integration tests. |
+| Database | Existing MySQL 8.4 with `github.com/go-sql-driver/mysql` (pure Go). Migrations with `github.com/pressly/goose/v3`, embedded in the binary. Integration tests use a MySQL 8.4 container through `github.com/testcontainers/testcontainers-go`. |
+| Containers | **Podman** (rootless) locally, not Docker: test containers through its API socket, images through `podman build`. GitHub's CI runners keep their own engine. |
 | File storage | CephFS mounted as a directory, behind a storage interface. |
 | Replicas | Exactly one, with one Telegram account. |
 | Triggers | REST backfill jobs and live updates. |
 
-Not decided, ask the user: MySQL driver, migration tool, test container tool, retention.
+Not decided, ask the user: retention of downloaded files.
+
+Measured by the spike (2026-12-07, one account, gotd v0.166.1): session reuse works; hash verification covered every part of a 6.7 MB and a 50 MB file; downloads from another DC work through `FileDC`; about 1.1 MB/s with 1 thread and 5.2 MB/s with 4 threads, with no flood waits.
 
 ## Layout
 
@@ -33,7 +36,8 @@ internal/config/                 flags + APP_* env vars, defaults and validation
 internal/model/                  request/response types (also used by swagger)
 internal/observability/          OTel SDK setup, slog trace handler
 internal/service/                business logic: JWTService; login, channels, jobs, watcher (planned)
-internal/repository/mysql/       MySQL adapters and migrations (planned)
+internal/repository/mysql/       MySQL: DSN hardening, goose migrations, session store, update state, GET_LOCK lock
+internal/secretbox/              AES-256-GCM with a version byte and associated data (session encryption)
 internal/repository/filestore/   CephFS file storage adapter (planned)
 internal/telegram/               gotd adapter (planned)
 internal/worker/                 job runner (planned)
@@ -53,13 +57,13 @@ Use the Go version from `go.mod` and `.go-version` (1.27.4). If your version man
 | `make keys` | Generate the RSA key pair in `keys/` (skips if present; `FORCE=1` overwrites) |
 | `make run` / `make build` | Run the API on `0.0.0.0:8080` / build `build/main` |
 | `make test` | `go test -race -count=1 ./...`, no network or containers |
-| `make test-integration` | _(planned)_ tests tagged `integration`, against a MySQL 8.4 container |
+| `make test-integration` | Tests tagged `integration` against a MySQL 8.4 container (Podman socket when usable, else testcontainers' own detection) |
 | `make check` | gofmt check, `go vet`, `go mod tidy -diff` (non-mutating) |
 | `make fmt` | `gofmt -w .` and `go mod tidy` (mutating) |
 | `make lint` | golangci-lint (binary, else pinned `go run`) |
 | `make swagger` | Regenerate `docs/` (needs `swag`) |
 | `make vulncheck` | govulncheck (binary, else pinned `go run`) |
-| `make docker-build` | Build the container image |
+| `make docker-build` | Build the container image (Podman by default; `CONTAINER_ENGINE` overrides) |
 
 Before finishing any change: `make check lint test`. Also run `make swagger` when handler annotations or `internal/model` change, `make test-integration` when MySQL code or migrations change, and `make vulncheck` when dependencies change.
 
@@ -92,7 +96,7 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 ### Session
 
 - The session is a credential for the whole account. Implement gotd's `session.Storage` over MySQL with authenticated encryption; the key comes from configuration, never the database. Never log, return or export it.
-- **One process per session.** Telegram invalidates a session that sends requests in parallel over two main connections (`AUTH_KEY_DUPLICATED`) and forces a new login. Take a MySQL `GET_LOCK` on a dedicated connection before connecting; if that connection is lost, stop the client. Deployments must stop the old instance first (Kubernetes: `strategy: Recreate`).
+- **One process per session.** Telegram invalidates a session that sends requests in parallel over two main connections (`AUTH_KEY_DUPLICATED`) and forces a new login. Take the MySQL `GET_LOCK` (`internal/repository/mysql`, name includes app, database and account) on a dedicated connection before connecting. Loss is detected within the check interval plus timeout (2s + 2s by default); stop the client **immediately** on `Lost()`. Deployments must stop the old instance first (Kubernetes: `strategy: Recreate`).
 - Use the owner's own `api_id` and `api_hash`, never a sample or third-party id.
 - Persist update state and access hashes in MySQL too; gotd keeps them in memory by default.
 
@@ -103,7 +107,7 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 
 ### Client lifecycle
 
-- `App.Run` in the template manages only HTTP. Add the client and workers to startup and shutdown. On shutdown: stop intake, checkpoint jobs, stop the client, then release the lock, all within the shutdown timeout.
+- `App.Run` in the template manages only HTTP. Add the client and workers to startup and shutdown. On shutdown: stop intake, checkpoint jobs, stop the client, release the lock, then close the MySQL pool. All steps share one deadline fixed when shutdown starts (`cmd/api/shutdown.go` runs cleanup steps newest first).
 - Use `Client.Start` + `Client.Shutdown`. Never call `Shutdown` from an update handler or callback; use `Stop` there.
 - `floodwait.Waiter` wraps the client's whole lifetime through its `Run`; also add the contrib rate limiter. Never bypass or shorten a flood wait.
 - Feed `OnConnectionState`, `OnAuthLost` and `OnFrozen` into metrics and logs, and expose the Telegram state through the API. `/readyz` must not block the login endpoints: a logged-out service still has to accept a login.
@@ -118,7 +122,7 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 
 - Filter by MIME type client-side; Telegram's search narrows to documents but not to PDF.
 - Identify a file by channel ID, message ID and document ID. File references expire: refetch the message and use `WithRefresh`. Never rely on a stored file reference.
-- Set `WithSize` and `WithVerify`; offsets must align to the part size when verification is off. Keep concurrency low and configurable.
+- Set `WithSize` and `WithVerify`; offsets must align to the part size when verification is off. Keep concurrency low and configurable: one file at a time, 2 threads by default, 4 at most. Always download through `client.FileDC`, including the home DC. Never apply the contrib rate limiter to file requests: it caps throughput.
 - Resume from the persisted cursor after a restart.
 
 ### Terms and content protection
@@ -136,10 +140,15 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 
 ## Database (MySQL 8.4)
 
-- Parameterized SQL only, with context on every call. Versioned, forward-only migrations.
-- `utf8mb4`, InnoDB, UTC timestamps. Telegram IDs are `BIGINT`.
+- Parameterized SQL only, with context on every call.
+- Migrations: goose, embedded, forward-only, **one statement per file** with `-- +goose NO TRANSACTION`. MySQL DDL auto-commits, so a multi-statement file that fails halfway cannot be re-run. Never edit a released migration; add a new one.
+- `utf8mb4`, InnoDB, UTC timestamps. Telegram IDs and Unix dates are `BIGINT`.
+- Connections are hardened in `dsn.go`: UTC, strict `sql_mode`, no multi-statements, no client-side interpolation, no `LOAD DATA LOCAL`. A non-loopback TCP address requires TLS unless `-mysql-allow-insecure-transport` is set. Do not weaken these.
+- Strict mode turns over-long values into errors. Truncate strings from Telegram (file names, titles, errors) by rune to the column limit before inserting; the migrations name the columns.
 - Deduplicate with a unique key on (channel, message, document), not with a read followed by a write.
-- Job states and their transitions are explicit. After a crash, running jobs return to the queue.
+- Claim the next download with `SELECT … WHERE status='queued' AND next_attempt_at <= UTC_TIMESTAMP(6) ORDER BY next_attempt_at, id LIMIT 1 FOR UPDATE SKIP LOCKED` in a short transaction, mark it `downloading`, commit. Never hold a transaction during a download.
+- Job states and their transitions are explicit. After a crash, running jobs and downloading documents return to the queue; requeueing a job clears `started_at`.
+- Channel and user access hashes live only in the update-state tables, not in `channels`.
 
 ## Testing
 
@@ -161,7 +170,7 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 
 - Never commit `keys/`, `.env`, sessions, downloads, tokens or credentials.
 - JWTs are RS256 only; expiry is always required. `POST /api/v1/token` mints tokens without authentication and exists only with `-jwt-dev-token-endpoint`. A token gives access to the Telegram account through this API, so never enable that endpoint outside local development.
-- Secrets (`api_hash`, encryption key, MySQL DSN) come from the environment or mounted files. Do not pass them as flags in production: flags show in process lists.
+- Secrets (`api_hash`, encryption key, MySQL DSN) come from the environment or mounted files. Do not pass them as flags in production: flags show in process lists. Prefer the `*-file` settings over env vars. Secret files are capped at 4 KiB, and a group- or world-readable one loads with a warning (Kubernetes mounts secrets 0644 by default). Wrap secret values in `config.Secret` so they never print.
 
 ## Do not touch
 
@@ -172,7 +181,8 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 ## Known risks
 
 - gotd: sessions dial static DC addresses ([#1871](https://github.com/gotd/td/issues/1871)), slow links are declared dead ([#1861](https://github.com/gotd/td/issues/1861)), clock skew hangs ([#1856](https://github.com/gotd/td/issues/1856), keep NTP running). Reported by research, not reproduced here.
-- Unverified until a spike: real throughput, hash availability for every file, login on Telegram's test servers.
+- With `WithVerify(true)`, gotd ends a download early **without an error** when the server returns no hashes. Always compare the written size with the document size.
+- Login on Telegram's test servers is unverified; automated tests use fakes instead.
 - The `swag` CLI (v1.16.4, in CI and CONTRIBUTING) and the `swag` library in `go.mod` are versioned separately. Change the CLI pin in both places together.
 
 ## Commits and pull requests

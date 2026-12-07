@@ -3,6 +3,9 @@ version: "2"
 
 run:
   timeout: 5m
+  # Lint the integration tests too (they need the tag to compile).
+  build-tags:
+    - integration
 
 linters:
   default: none

@@ -26,6 +26,13 @@ type Config struct {
 	Log           LogConfig
 	Observability ObservabilityConfig
 	JWT           JWTConfig
+	MySQL         MySQLConfig
+	Session       SessionConfig
+
+	// Warnings lists problems that do not stop the service, such as a
+	// secret file readable by others. The caller logs them. They never
+	// contain secret values.
+	Warnings []string
 }
 
 // ConfigError aggregates every validation error found while loading.
@@ -53,6 +60,9 @@ func (ce *ConfigError) Error() string {
 func (ce *ConfigError) Unwrap() []error {
 	return ce.AppendedErrors
 }
+
+// secretFlags lists flags whose values must never appear in errors or output.
+var secretFlags = map[string]bool{"mysql-dsn": true, "session-key": true}
 
 // EnvName returns the environment variable that sets the given flag.
 func EnvName(flagName string) string {
@@ -95,6 +105,30 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.DurationVar(&cfg.JWT.TokenTTL, "jwt-token-ttl", DefaultJWTTokenTTL, "Lifetime of issued JWT tokens")
 	fs.BoolVar(&cfg.JWT.DevTokenEndpoint, "jwt-dev-token-endpoint", false, "Enable the unauthenticated POST /token endpoint (development only)")
 
+	// MySQL. Secrets use fs.Func so no default or current value is ever
+	// printed, and setting them cannot fail with an error that quotes them.
+	fs.Func("mysql-dsn", "MySQL DSN, e.g. user:pass@tcp(host:3306)/db (secret: prefer -mysql-dsn-file; empty disables MySQL)", func(v string) error {
+		cfg.MySQL.DSN = NewSecret(v)
+		return nil
+	})
+	fs.StringVar(&cfg.MySQL.DSNFile, "mysql-dsn-file", "", "File holding the MySQL DSN")
+	fs.IntVar(&cfg.MySQL.MaxOpenConns, "mysql-max-open-conns", DefaultMySQLMaxOpenConns, "Maximum open MySQL connections (at least 2)")
+	fs.IntVar(&cfg.MySQL.MaxIdleConns, "mysql-max-idle-conns", DefaultMySQLMaxIdleConns, "Maximum idle MySQL connections")
+	fs.DurationVar(&cfg.MySQL.ConnMaxLifetime, "mysql-conn-max-lifetime", DefaultMySQLConnMaxLifetime, "Maximum lifetime of a MySQL connection (0 keeps connections forever)")
+	fs.DurationVar(&cfg.MySQL.ConnMaxIdleTime, "mysql-conn-max-idle-time", DefaultMySQLConnMaxIdleTime, "Maximum idle time of a MySQL connection (0 keeps idle connections forever)")
+	fs.DurationVar(&cfg.MySQL.ConnectTimeout, "mysql-connect-timeout", DefaultMySQLConnectTimeout, "Timeout for dialing MySQL and the startup ping")
+	fs.BoolVar(&cfg.MySQL.Migrate, "mysql-migrate", DefaultMySQLMigrate, "Apply pending schema migrations at startup")
+	fs.BoolVar(&cfg.MySQL.AllowInsecureTransport, "mysql-allow-insecure-transport", false, "Allow plain-text (no TLS) MySQL connections to non-loopback hosts: the password and data cross the network unencrypted")
+	fs.DurationVar(&cfg.MySQL.LockCheckInterval, "mysql-lock-check-interval", DefaultMySQLLockCheckInterval, "How often the single-instance lock is re-confirmed")
+	fs.DurationVar(&cfg.MySQL.LockCheckTimeout, "mysql-lock-check-timeout", DefaultMySQLLockCheckTimeout, "Timeout of one single-instance lock confirmation")
+
+	// Telegram session encryption
+	fs.Func("session-key", "Base64 of the 32-byte key encrypting the Telegram session (secret: prefer -session-key-file; required with MySQL)", func(v string) error {
+		cfg.Session.encoded = NewSecret(v)
+		return nil
+	})
+	fs.StringVar(&cfg.Session.KeyFile, "session-key-file", "", "File holding the base64 session encryption key")
+
 	return fs
 }
 
@@ -114,6 +148,10 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 			return
 		}
 		if err := fs.Set(f.Name, v); err != nil {
+			if secretFlags[f.Name] {
+				errs = append(errs, fmt.Errorf("invalid value for %s", name))
+				return
+			}
 			errs = append(errs, fmt.Errorf("invalid value %q for %s: %w", v, name, err))
 		}
 	})
@@ -138,6 +176,16 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 		errs = append(errs, err)
 	}
 	if err := cfg.JWT.LoadKeys(); err != nil {
+		errs = append(errs, err)
+	}
+	warnings, err := cfg.MySQL.resolve()
+	cfg.Warnings = append(cfg.Warnings, warnings...)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	warnings, err = cfg.Session.resolve(cfg.MySQL.Enabled())
+	cfg.Warnings = append(cfg.Warnings, warnings...)
+	if err != nil {
 		errs = append(errs, err)
 	}
 

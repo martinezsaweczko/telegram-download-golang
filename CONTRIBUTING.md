@@ -17,14 +17,16 @@ Thanks for helping improve this service. This guide gets you from clone to pull 
 | openssl | any | required by `make keys` |
 | golangci-lint | v2.15.0 | optional; `make lint` falls back to `go run` (needs network) |
 | swag | v1.16.4 | only to regenerate the OpenAPI docs |
-| Docker | any | only for `make docker-build` |
+| Podman | 4 or later, rootless is fine | for `make test-integration` and `make docker-build`; enable the API socket with `systemctl --user enable --now podman.socket` |
+
+`make test-integration` starts a throwaway MySQL 8.4 container (`docker.io/library/mysql:8.4`). With `DOCKER_HOST` unset, the Podman socket at `$XDG_RUNTIME_DIR/podman/podman.sock` present and no Docker socket you can use, it targets Podman and disables Ryuk. Otherwise testcontainers finds Docker or `DOCKER_HOST` itself. The tests fail, rather than skip, when no socket is reachable. They remove their container when they finish. If a test panics or times out, the container stays behind; remove it with `podman rm -f $(podman ps -aq --filter label=telegram-download-golang.integration)`. `make docker-build` uses Podman by default; set `CONTAINER_ENGINE=docker` to use Docker.
 
 ## Workflow
 
 - **Branches:** `<type>/<short-description>`, for example `feat/user-endpoint` or `fix/token-expiry`.
 - **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`). The release changelog is generated from them.
 - **Tests:** keep tests in the same commit as the behavior they cover.
-- **Checks:** run `make check lint test` before pushing. CI runs the same checks plus `govulncheck`, a swagger drift check and a Docker build.
+- **Checks:** run `make check lint test` before pushing, and `make test-integration` when MySQL code or migrations change. CI runs the same checks plus the integration tests, `govulncheck`, a swagger drift check and a Docker build.
 - **Release config:** when you change `.goreleaser.yaml`, run `make release-check` (it falls back to `go run`, which needs network).
 - **Telegram:** automated tests never use a real Telegram account or the production MySQL. Read the Telegram rules in [`AGENTS.md`](AGENTS.md) before touching login, sessions or downloads.
 - **Pull requests:** fill in the template and link the related issue.

@@ -94,6 +94,25 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-jwt-audience` | `APP_JWT_AUDIENCE` | empty | Audience set on and required from tokens (empty disables the check) |
 | `-jwt-token-ttl` | `APP_JWT_TOKEN_TTL` | `1h0m0s` | Lifetime of issued tokens |
 | `-jwt-dev-token-endpoint` | `APP_JWT_DEV_TOKEN_ENDPOINT` | `false` | Enable the unauthenticated `POST /api/v1/token` (development only) |
+| `-mysql-dsn` | `APP_MYSQL_DSN` | empty | **Secret.** MySQL DSN, e.g. `user:pass@tcp(host:3306)/db`. Empty disables MySQL |
+| `-mysql-dsn-file` | `APP_MYSQL_DSN_FILE` | empty | File holding the DSN (set only one of the DSN and the file) |
+| `-mysql-max-open-conns` | `APP_MYSQL_MAX_OPEN_CONNS` | `10` | Maximum open connections (at least 2: the instance lock holds one) |
+| `-mysql-max-idle-conns` | `APP_MYSQL_MAX_IDLE_CONNS` | `5` | Maximum idle connections |
+| `-mysql-conn-max-lifetime` | `APP_MYSQL_CONN_MAX_LIFETIME` | `30m0s` | Maximum connection lifetime (`0` keeps connections) |
+| `-mysql-conn-max-idle-time` | `APP_MYSQL_CONN_MAX_IDLE_TIME` | `5m0s` | Maximum connection idle time (`0` keeps idle connections) |
+| `-mysql-connect-timeout` | `APP_MYSQL_CONNECT_TIMEOUT` | `10s` | Dial and startup ping timeout |
+| `-mysql-migrate` | `APP_MYSQL_MIGRATE` | `true` | Apply pending schema migrations at startup |
+| `-mysql-allow-insecure-transport` | `APP_MYSQL_ALLOW_INSECURE_TRANSPORT` | `false` | Allow plain-text (no TLS) connections to a non-loopback MySQL host. Leave off: the password and data would cross the network unencrypted |
+| `-mysql-lock-check-interval` | `APP_MYSQL_LOCK_CHECK_INTERVAL` | `2s` | How often the single-instance lock is re-confirmed |
+| `-mysql-lock-check-timeout` | `APP_MYSQL_LOCK_CHECK_TIMEOUT` | `2s` | Timeout of one lock confirmation (loss is detected within about interval + timeout) |
+| `-session-key` | `APP_SESSION_KEY` | empty | **Secret.** Base64 of 32 random bytes (`openssl rand -base64 32`) encrypting the Telegram session. Required with MySQL |
+| `-session-key-file` | `APP_SESSION_KEY_FILE` | empty | File holding the base64 session key (set only one of the key and the file) |
+
+**Secrets:** flags are visible to every user of the host in the process list. In production, pass the DSN and the session key through the `_FILE` settings (mounted secrets) or environment variables, never as flags. Secret files are limited to 4 KiB; a file readable by group or others still loads (Kubernetes mounts default to `0644`) but logs a warning naming the file. A session key that is one byte repeated (such as all zeros) is refused. Logs show only the DSN's host, port and database, and secrets print as `[REDACTED]`. Losing the session key means logging in to Telegram again.
+
+MySQL is optional for now. Without a DSN the service runs as before. With one, it connects at startup, applies migrations, and enforces `parseTime`, UTC (`loc` and `time_zone`), `utf8mb4`, a strict `sql_mode`, server-side placeholders, and no multi-statement queries, local-file loading or cleartext passwords, whatever the DSN says.
+
+**TLS:** a TCP connection to anything other than loopback (`127.0.0.0/8`, `::1`, `localhost`) needs TLS, or startup fails. Use `tls=true` in the DSN, which verifies the server certificate against the system roots. `tls=skip-verify` encrypts but accepts any certificate, so prefer `tls=true`. `tls=preferred` is refused because it falls back to plain text. Unix sockets need no TLS. `-mysql-allow-insecure-transport` disables the check.
 
 ## Endpoints
 
@@ -116,12 +135,13 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `make run` | Build and run the API |
 | `make build` | Build `build/main` with version metadata |
 | `make test` | Run tests with the race detector |
+| `make test-integration` | Run the `integration`-tagged tests against a throwaway MySQL 8.4 container (Podman socket by default, or `DOCKER_HOST`) |
 | `make check` | Non-mutating gofmt, vet and module tidiness checks |
 | `make fmt` | Format code and tidy modules |
 | `make lint` | Run golangci-lint |
 | `make vulncheck` | Run govulncheck |
 | `make swagger` | Regenerate the OpenAPI docs in `docs/` |
-| `make docker-build` | Build the container image |
+| `make docker-build` | Build the container image with Podman (`CONTAINER_ENGINE=docker` uses Docker) |
 | `make release-check` | Validate `.goreleaser.yaml` |
 | `make clean` | Remove `build/` |
 | `make clean-swagger` | Remove the generated `docs/` (run `make swagger` to restore it) |

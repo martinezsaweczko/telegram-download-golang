@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,12 +26,14 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/martinezsaweczko/telegram-download-golang/docs"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
+	mysqlrepo "github.com/martinezsaweczko/telegram-download-golang/internal/repository/mysql"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/server"
 )
 
@@ -73,8 +76,26 @@ func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io
 		slog.NewJSONHandler(out, &slog.HandlerOptions{Level: config.ParseLogLevel(cfg.Log.Level)}),
 	))
 
+	// Only the DSN's host, port and database are ever logged.
+	var dsn mysqlrepo.DSNSummary
+	if cfg.MySQL.Enabled() {
+		if dsn, err = mysqlrepo.SummarizeDSN(cfg.MySQL.DSN.Reveal()); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Configuration error: %v\n", err)
+			return 1
+		}
+	}
+
 	log.Info("Build info", "version", version, "build_time", buildTime, "app_name", appName)
 	log.Info("Configuration loaded",
+		"mysql_enabled", cfg.MySQL.Enabled(),
+		"mysql_host", dsn.Host,
+		"mysql_port", dsn.Port,
+		"mysql_database", dsn.Database,
+		"mysql_migrate", cfg.MySQL.Migrate,
+		"mysql_max_open_conns", cfg.MySQL.MaxOpenConns,
+		"mysql_allow_insecure_transport", cfg.MySQL.AllowInsecureTransport,
+		"mysql_lock_check_interval", cfg.MySQL.LockCheckInterval,
+		"mysql_lock_check_timeout", cfg.MySQL.LockCheckTimeout,
 		"address", cfg.Server.Address,
 		"port", cfg.Server.Port,
 		"shutdown_timeout", cfg.Server.ShutdownTimeout,
@@ -87,23 +108,39 @@ func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io
 		"otel_endpoint", cfg.Observability.OTLPEndpoint,
 	)
 
+	for _, w := range cfg.Warnings {
+		log.Warn("Configuration warning", "warning", w)
+	}
+
 	// SIGINT and SIGTERM cancel ctx, which starts a graceful shutdown.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// One deadline for the whole shutdown, fixed when the signal arrives
+	// (or when Run returns on its own). After App.Run has stopped HTTP, the
+	// steps below run newest first, each with only the time that remains.
+	deadline := newShutdownDeadline(cfg.Server.ShutdownTimeout, time.Now)
+	deadline.watch(ctx)
+	var shutdown shutdownSequence
+	defer func() { shutdown.run(deadline.start(), log) }()
 
 	otelShutdown, observabilityInst, err := observability.SetupOTelSDK(ctx, &cfg.Observability, version)
 	if err != nil {
 		log.Error("OpenTelemetry setup error", "error", err)
 		return 1
 	}
-	defer func() {
-		// ctx is cancelled by now, so flushing telemetry gets its own deadline.
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
-		defer cancel()
-		if err := otelShutdown(shutdownCtx); err != nil {
-			log.Error("OpenTelemetry shutdown error", "error", err)
+	shutdown.add("telemetry", otelShutdown)
+
+	if cfg.MySQL.Enabled() {
+		db, err := openMySQL(ctx, cfg, log)
+		if err != nil {
+			log.Error("MySQL startup error", "error", err)
+			return 1
 		}
-	}()
+		// Milestone 3 registers the instance lock's release after this, so
+		// it runs before the pool closes.
+		shutdown.add("mysql", func(ctx context.Context) error { return closeMySQL(ctx, db) })
+	}
 
 	// Leave Host empty so Swagger UI targets the host serving the page,
 	// instead of the bind address (0.0.0.0 is not reachable from a browser).
@@ -138,4 +175,33 @@ func run(args []string, lookupEnv func(string) (string, bool), stdout, stderr io
 
 	log.Info("Application terminated")
 	return 0
+}
+
+// openMySQL opens and pings the pool, then applies pending migrations when
+// enabled. Its errors never contain the DSN's password.
+func openMySQL(ctx context.Context, cfg *config.Config, log *slog.Logger) (*sql.DB, error) {
+	db, err := mysqlrepo.Open(ctx, mysqlrepo.OpenConfig{
+		DSN:                    cfg.MySQL.DSN.Reveal(),
+		MaxOpenConns:           cfg.MySQL.MaxOpenConns,
+		MaxIdleConns:           cfg.MySQL.MaxIdleConns,
+		ConnMaxLifetime:        cfg.MySQL.ConnMaxLifetime,
+		ConnMaxIdleTime:        cfg.MySQL.ConnMaxIdleTime,
+		ConnectTimeout:         cfg.MySQL.ConnectTimeout,
+		AllowInsecureTransport: cfg.MySQL.AllowInsecureTransport,
+		Log:                    log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	log.Info("MySQL connected")
+	if !cfg.MySQL.Migrate {
+		return db, nil
+	}
+	report, err := mysqlrepo.Migrate(ctx, db)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	log.Info("MySQL migrations applied", "applied", report.Applied, "schema_version", report.Version)
+	return db, nil
 }

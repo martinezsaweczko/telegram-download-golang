@@ -19,7 +19,10 @@ GOVULNCHECK_VERSION ?= v1.9.0
 # Set FORCE=1 to overwrite existing signing keys with `make keys`.
 FORCE ?= 0
 
-.PHONY: all build run test check fmt lint release-check vulncheck swagger docker-build clean clean-swagger keys clean-keys
+# Container engine for image builds: podman (default) or docker.
+CONTAINER_ENGINE ?= podman
+
+.PHONY: all build run test test-integration check fmt lint release-check vulncheck swagger docker-build clean clean-swagger keys clean-keys
 
 all: check test build
 
@@ -34,6 +37,19 @@ run: build
 ## test: run the test suite with the race detector
 test:
 	go test -race -count=1 ./...
+
+## test-integration: run the integration-tagged tests against a MySQL 8.4 container.
+## With DOCKER_HOST unset, a rootless Podman socket in $XDG_RUNTIME_DIR, and no
+## Docker socket this user can use, it points DOCKER_HOST at Podman and disables
+## Ryuk (unreliable on rootless Podman; the tests remove their own container).
+## Otherwise testcontainers' own detection applies.
+test-integration:
+	@podman_sock="$${XDG_RUNTIME_DIR:+$${XDG_RUNTIME_DIR}/podman/podman.sock}"; \
+	if [ -z "$${DOCKER_HOST:-}" ] && [ -n "$$podman_sock" ] && [ -S "$$podman_sock" ] && [ ! -w /var/run/docker.sock ]; then \
+		export DOCKER_HOST="unix://$$podman_sock" TESTCONTAINERS_RYUK_DISABLED=true; \
+		echo "Using Podman at $$DOCKER_HOST (Ryuk disabled)"; \
+	fi; \
+	go test -race -count=1 -tags integration ./...
 
 ## check: non-mutating checks (formatting, vet, module tidiness)
 check:
@@ -79,9 +95,9 @@ vulncheck:
 swagger:
 	swag init -g cmd/api/main.go -o docs
 
-## docker-build: build the container image tagged $(APP_NAME):$(VERSION)
+## docker-build: build the container image tagged $(APP_NAME):$(VERSION) with $(CONTAINER_ENGINE) (Podman by default; CONTAINER_ENGINE=docker uses Docker)
 docker-build:
-	docker build --build-arg VERSION=$(VERSION) --build-arg BUILD_TIME=$(BUILD_TIME) -t $(APP_NAME):$(VERSION) .
+	$(CONTAINER_ENGINE) build --build-arg VERSION=$(VERSION) --build-arg BUILD_TIME=$(BUILD_TIME) -t $(APP_NAME):$(VERSION) .
 
 ## clean: remove build artifacts
 clean:
