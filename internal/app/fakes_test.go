@@ -124,6 +124,10 @@ func (c *fakeClient) CheckPassword(context.Context, string) (service.TelegramUse
 	return service.TelegramUser{}, errors.New("fake: not implemented")
 }
 
+func (c *fakeClient) FetchDocument(context.Context, service.DocumentRef) (service.FetchResult, error) {
+	return service.FetchResult{}, errors.New("fake: not implemented")
+}
+
 func (c *fakeClient) AuthStatus(ctx context.Context) (service.AuthStatus, error) {
 	c.ev.add("telegram.auth_status")
 	if c.authHook != nil {
@@ -172,4 +176,34 @@ func (f *fakeTelegram) install(a *app.App) *app.App {
 			f.factories++
 			return f.client, nil
 		})
+}
+
+// fakeWorker is a DownloadWorker that records its lifecycle.
+type fakeWorker struct {
+	ev       *events
+	startErr error
+	lock     app.InstanceLock
+	login    *service.LoginService
+}
+
+func (w *fakeWorker) Start(context.Context) error {
+	w.ev.add("downloads.start")
+	return w.startErr
+}
+
+func (w *fakeWorker) Shutdown(context.Context) error {
+	w.ev.add("downloads.shutdown")
+	return nil
+}
+
+// installWorker adds the fake download worker to an app.
+func (f *fakeTelegram) installWorker(a *app.App, w *fakeWorker) *app.App {
+	return a.WithDownloads(func(lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error) {
+		f.ev.add("downloads.new")
+		w.lock, w.login = lock, login
+		if client != app.TelegramClient(f.client) {
+			return nil, errors.New("worker got another client")
+		}
+		return w, nil
+	})
 }

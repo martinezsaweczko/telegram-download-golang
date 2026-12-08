@@ -114,6 +114,9 @@ func TestSecondInstanceCannotStart(t *testing.T) {
 		env["APP_MYSQL_ALLOW_INSECURE_TRANSPORT"] = "true"
 		env["APP_MYSQL_CONNECT_TIMEOUT"] = "30s"
 		env["APP_MYSQL_LOCK_CHECK_INTERVAL"] = "200ms"
+		// A fresh storage root per instance, initialized on start.
+		env["APP_STORAGE_ROOT"] = t.TempDir()
+		env["APP_STORAGE_INIT_ROOT"] = "true"
 		return env
 	}
 	envA, envB := newEnv(), newEnv()

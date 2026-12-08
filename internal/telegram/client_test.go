@@ -123,7 +123,9 @@ func TestClientLifecycleAndLogin(t *testing.T) {
 	if err := client.Start(ctx); err == nil {
 		t.Error("second Start() = nil, want an error")
 	}
-	if st := client.ConnectionStatus().State; st != service.ConnectionConnected {
+	// gotd reports the connection state through a callback that can run just
+	// after Start returns, so poll on a deadline instead of reading once.
+	if st := waitConnectionState(t, client, service.ConnectionConnected, 10*time.Second); st != service.ConnectionConnected {
 		t.Errorf("connection state after Start = %s, want connected", st)
 	}
 
@@ -244,5 +246,26 @@ func TestClientStartFailsWithinItsContext(t *testing.T) {
 	}
 	if err := client.Shutdown(t.Context()); err != nil {
 		t.Errorf("Shutdown() after a failed Start error = %v", err)
+	}
+}
+
+// waitConnectionState polls the client's connection state until it equals
+// want or the timeout passes, and returns the last state seen.
+func waitConnectionState(t *testing.T, c *Client, want service.ConnectionState, timeout time.Duration) service.ConnectionState {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		st := c.ConnectionStatus().State
+		if st == want {
+			return st
+		}
+		select {
+		case <-deadline.C:
+			return st
+		case <-tick.C:
+		}
 	}
 }

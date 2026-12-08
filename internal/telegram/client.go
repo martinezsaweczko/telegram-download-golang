@@ -62,6 +62,10 @@ type Config struct {
 	Now func() time.Time
 	// Log receives lifecycle events; nil discards them.
 	Log *slog.Logger
+	// DownloadThreads is the number of parallel part requests per
+	// download, 1 to MaxDownloadThreads; zero means
+	// DefaultDownloadThreads.
+	DownloadThreads int
 
 	// options lets tests point the client at an in-process server.
 	options func(*td.Options)
@@ -71,6 +75,7 @@ type Config struct {
 // then Shutdown; a Client cannot be restarted.
 type Client struct {
 	*authOps
+	*fileOps
 
 	client *td.Client
 	waiter *floodwait.Waiter
@@ -87,6 +92,7 @@ type Client struct {
 var (
 	_ service.TelegramAuth       = (*Client)(nil)
 	_ service.TelegramConnection = (*Client)(nil)
+	_ service.TelegramFiles      = (*Client)(nil)
 )
 
 // New builds a client. It does not connect: call Start.
@@ -98,6 +104,11 @@ func New(cfg Config) (*Client, error) {
 		return nil, errors.New("telegram client: phone number is required")
 	case cfg.Session == nil:
 		return nil, errors.New("telegram client: session store is required")
+	case cfg.DownloadThreads < 0 || cfg.DownloadThreads > MaxDownloadThreads:
+		return nil, fmt.Errorf("telegram client: download threads must be between 1 and %d", MaxDownloadThreads)
+	}
+	if cfg.DownloadThreads == 0 {
+		cfg.DownloadThreads = DefaultDownloadThreads
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -155,9 +166,12 @@ func New(cfg Config) (*Client, error) {
 
 	// Login requests go through the Waiter only; metadata requests also
 	// through the rate limiter, which wraps the client (and so the Waiter).
+	// File requests go through FileDC, whose invokers gotd wraps with
+	// Options.Middlewares (the Waiter) but never with the rate limiter.
 	meta := ratelimit.New(rate.Every(metadataEvery), metadataBurst).Handle(client)
 	return &Client{
 		authOps: newAuthOps(client, meta, cfg.APIID, cfg.APIHash, cfg.Phone, state),
+		fileOps: newFileOps(meta, client.FileDC, cfg.DownloadThreads),
 		client:  client,
 		waiter:  waiter,
 		state:   state,

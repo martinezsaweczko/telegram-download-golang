@@ -62,8 +62,24 @@ func (f *fakeDeps) deps() deps {
 			f.ev.add("telegram.new")
 			return newFakeClient(f.ev), nil
 		},
+		newDownloads: func(*sql.DB, *config.Config, *slog.Logger, app.InstanceLock, app.TelegramClient, *service.LoginService) (app.DownloadWorker, error) {
+			f.ev.add("downloads.new")
+			return fakeWorker{ev: f.ev}, nil
+		},
 		started: func() { close(f.started) },
 	}
+}
+
+type fakeWorker struct{ ev *eventLog }
+
+func (w fakeWorker) Start(context.Context) error {
+	w.ev.add("downloads.start")
+	return nil
+}
+
+func (w fakeWorker) Shutdown(context.Context) error {
+	w.ev.add("downloads.shutdown")
+	return nil
 }
 
 type fakeLock struct {
@@ -115,6 +131,10 @@ func (c *fakeClient) SignIn(context.Context, service.CodeHandle, string) (servic
 
 func (c *fakeClient) CheckPassword(context.Context, string) (service.TelegramUser, error) {
 	return service.TelegramUser{}, errors.New("fake")
+}
+
+func (c *fakeClient) FetchDocument(context.Context, service.DocumentRef) (service.FetchResult, error) {
+	return service.FetchResult{}, errors.New("fake: not implemented")
 }
 
 func (c *fakeClient) AuthStatus(context.Context) (service.AuthStatus, error) {

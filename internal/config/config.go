@@ -30,6 +30,8 @@ type Config struct {
 	MySQL         MySQLConfig
 	Session       SessionConfig
 	Telegram      TelegramConfig
+	Storage       StorageConfig
+	Download      DownloadConfig
 
 	// Warnings lists problems that do not stop the service, such as a
 	// secret file readable by others. The caller logs them. They never
@@ -162,8 +164,28 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.IntVar(&cfg.Telegram.LoginWrongGuessesPerDay, "telegram-login-wrong-guesses-per-day", DefaultTelegramLoginWrongGuessesPerDay, "Maximum wrong codes and passwords together in any 24 hours")
 	fs.DurationVar(&cfg.Telegram.AuthCheckInterval, "telegram-auth-check-interval", DefaultTelegramAuthCheckInterval, "How often an authorized session is checked with Telegram")
 
+	// Storage and downloads
+	fs.StringVar(&cfg.Storage.Root, "storage-root", DefaultStorageRoot, "Absolute path of the download storage (the CephFS mount); it must hold the marker file "+storageMarker)
+	fs.BoolVar(&cfg.Storage.InitRoot, "storage-init-root", false, "Create the storage marker file with a new root ID and record the ID in MySQL (first start on a new, empty storage only)")
+	fs.Int64Var(&cfg.Storage.MaxFileBytes, "storage-max-file-bytes", DefaultStorageMaxFileBytes, "Largest document downloaded, in bytes; larger ones fail as too_large")
+	fs.Int64Var(&cfg.Storage.MinFreeBytes, "storage-min-free-bytes", DefaultStorageMinFreeBytes, "Bytes always left free on the storage")
+	fs.IntVar(&cfg.Storage.EvictThresholdPercent, "storage-evict-threshold-percent", DefaultStorageEvictThresholdPercent, "Storage usage (1-99%) above which the oldest downloads are deleted")
+	fs.Int64Var(&cfg.Storage.CapacityBytes, "storage-capacity-bytes", 0, "Capacity the eviction threshold applies to, for a storage sharing its file system; usage is then the smaller of statfs and the downloaded bytes (0: statfs alone)")
+	fs.Int64Var(&cfg.Storage.EvictMaxBytesPerRun, "storage-evict-max-bytes-per-run", 0, "Bytes one eviction run may delete (0: 10% of the capacity)")
+	fs.IntVar(&cfg.Storage.EvictMaxFilesPerRun, "storage-evict-max-files-per-run", DefaultStorageEvictMaxFilesPerRun, "Files one eviction run may delete")
+	fs.IntVar(&cfg.Storage.ReconcileMaxMissingPercent, "storage-reconcile-max-missing-percent", DefaultStorageReconcileMaxMissingPercent, "Share (1-100%) of downloaded files that may be missing at startup before it is refused")
+	fs.IntVar(&cfg.Storage.ReconcileMinMissing, "storage-reconcile-min-missing", DefaultStorageReconcileMinMissing, "Missing downloaded files always accepted at startup; the start is refused only above both this count and the share")
+	fs.BoolVar(&cfg.Storage.AllowMassReconcile, "storage-allow-mass-reconcile", false, "Start even when more downloaded files are missing than allowed, marking them evicted (one start only)")
+	fs.IntVar(&cfg.Download.Threads, "download-threads", DefaultDownloadThreads, "Parallel part requests per download (1-4)")
+	fs.IntVar(&cfg.Download.MaxAttempts, "download-max-attempts", DefaultDownloadMaxAttempts, "Tries per document before it is marked failed")
+	fs.IntVar(&cfg.Download.BreakerFailures, "download-breaker-failures", DefaultDownloadBreakerFailures, "Consecutive download failures that pause the worker (1 minute, doubling up to 30)")
+
 	return fs
 }
+
+// storageMarker names the storage root's marker file; it matches
+// filestore.MarkerName.
+const storageMarker = ".telegram-download-golang-root"
 
 // Load builds the configuration from defaults, then the environment read
 // through lookupEnv (typically os.LookupEnv), then args (typically
@@ -215,6 +237,12 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 		if err := cfg.JWT.LoadKeys(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := cfg.Storage.validate(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := cfg.Download.validate(); err != nil {
+		errs = append(errs, err)
 	}
 	warnings, err := cfg.MySQL.resolve()
 	cfg.Warnings = append(cfg.Warnings, warnings...)

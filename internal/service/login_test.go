@@ -1071,3 +1071,31 @@ func TestNewLoginServiceValidates(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginChangedSignalsEveryStateChange(t *testing.T) {
+	h := newHarness(t)
+	changed := h.svc.Changed()
+	select {
+	case <-changed:
+		t.Fatal("Changed() closed without a state change")
+	default:
+	}
+	if _, err := h.svc.RequestCode(t.Context()); err != nil {
+		t.Fatalf("RequestCode() error = %v", err)
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("Changed() not closed after unauthorized -> code_requested")
+	}
+	next := h.svc.Changed()
+	if next == changed {
+		t.Fatal("Changed() returned the closed channel again")
+	}
+	h.reply(stepResult{sent: service.SentCode{Handle: service.NewCodeHandle(testHash), Delivery: service.CodeDeliveryApp}})
+	select {
+	case <-next:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Changed() not closed after code_requested -> code_sent")
+	}
+}

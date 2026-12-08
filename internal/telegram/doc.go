@@ -8,5 +8,6 @@
 // never do. Client implements service.TelegramAuth (the login operations,
 // with Telegram errors mapped to the service's typed errors) and
 // service.TelegramConnection (connection state, frozen account, flood wait
-// and lost authorization).
+// and lost authorization) and service.TelegramFiles (fresh message fetch,
+// content protection checks and verified downloads through FileDC).
 package telegram

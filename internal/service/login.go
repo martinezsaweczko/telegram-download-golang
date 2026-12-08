@@ -265,6 +265,8 @@ type LoginService struct {
 	codeRequests []time.Time
 	wrongGuesses []time.Time
 	user         *TelegramUser
+	// changed is closed and replaced at every state change.
+	changed chan struct{}
 	// gen identifies the current background step; a result from an older
 	// step is ignored.
 	gen uint64
@@ -318,6 +320,7 @@ func NewLoginService(cfg LoginServiceConfig) (*LoginService, error) {
 		after:             cfg.After,
 		log:               cfg.Log,
 		state:             StateUnauthorized,
+		changed:           make(chan struct{}),
 	}, nil
 }
 
@@ -739,6 +742,16 @@ func (s *LoginService) setStateLocked(ctx context.Context, next LoginState) {
 	}
 	s.log.InfoContext(ctx, "Telegram login state changed", "from", s.state, "to", next, "reason", s.reason)
 	s.state = next
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+// Changed returns a channel closed at the next state change. Take it
+// before reading Status, so no change between the two is missed.
+func (s *LoginService) Changed() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.changed
 }
 
 func (s *LoginService) statusLocked(now time.Time) LoginStatus {

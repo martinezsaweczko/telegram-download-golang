@@ -68,10 +68,23 @@ func TestMigrationsAreVersionedAndForwardOnly(t *testing.T) {
 		if !strings.Contains(body, "-- +goose NO TRANSACTION") {
 			t.Errorf("%s: missing -- +goose NO TRANSACTION", name)
 		}
-		if n := strings.Count(body, "CREATE TABLE"); n != 1 {
-			t.Errorf("%s: has %d CREATE TABLE statements, want exactly 1", name, n)
+		if n := statementCount(body); n != 1 {
+			t.Errorf("%s: has %d statements, want exactly 1", name, n)
 		}
 	}
+}
+
+// statementCount counts the statements of a migration: semicolons outside
+// "--" comment lines. Migrations contain no semicolons in strings.
+func statementCount(body string) int {
+	n := 0
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
+		}
+		n += strings.Count(line, ";")
+	}
+	return n
 }
 
 func TestMigrationsCreateEveryTableInForeignKeyOrder(t *testing.T) {
@@ -95,7 +108,7 @@ func TestMigrationsCreateEveryTableInForeignKeyOrder(t *testing.T) {
 		}
 	}
 	want := []string{
-		"channels", "documents", "jobs", "telegram_channel_access_hashes", "telegram_channel_state",
+		"channels", "documents", "jobs", "storage_roots", "telegram_channel_access_hashes", "telegram_channel_state",
 		"telegram_sessions", "telegram_update_state", "telegram_user_access_hashes",
 	}
 	for _, table := range want {

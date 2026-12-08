@@ -11,9 +11,12 @@ import (
 
 	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/repository/filestore"
 	mysqlrepo "github.com/martinezsaweczko/telegram-download-golang/internal/repository/mysql"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/secretbox"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
 	tgclient "github.com/martinezsaweczko/telegram-download-golang/internal/telegram"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/worker"
 )
 
 // lockApp names the application in the instance lock.
@@ -32,6 +35,9 @@ type deps struct {
 	// newTelegram builds the Telegram client; it does not connect. The
 	// client stops persisting its session once lock is lost.
 	newTelegram func(db *sql.DB, cfg *config.Config, log *slog.Logger, meter metric.MeterProvider, lock app.InstanceLock) (app.TelegramClient, error)
+	// newDownloads builds the download worker on the storage root and the
+	// document queue.
+	newDownloads func(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error)
 	// started, when set, is called once the application serves. Tests use
 	// it to wait without polling.
 	started func()
@@ -39,9 +45,10 @@ type deps struct {
 
 func productionDeps() deps {
 	return deps{
-		openMySQL:   openMySQL,
-		acquireLock: acquireInstanceLock,
-		newTelegram: newTelegramClient,
+		openMySQL:    openMySQL,
+		acquireLock:  acquireInstanceLock,
+		newTelegram:  newTelegramClient,
+		newDownloads: newDownloadWorker,
 	}
 }
 
@@ -77,18 +84,110 @@ func newTelegramClient(db *sql.DB, cfg *config.Config, log *slog.Logger, meter m
 		return nil, err
 	}
 	client, err := tgclient.New(tgclient.Config{
-		APIID:         cfg.Telegram.APIID,
-		APIHash:       cfg.Telegram.APIHash.Reveal(),
-		Phone:         cfg.Telegram.Phone.Reveal(),
-		Session:       sessionStore{store: store, lost: lock.Lost()},
-		AppVersion:    version,
-		MeterProvider: meter,
-		Log:           log,
+		APIID:           cfg.Telegram.APIID,
+		APIHash:         cfg.Telegram.APIHash.Reveal(),
+		Phone:           cfg.Telegram.Phone.Reveal(),
+		Session:         sessionStore{store: store, lost: lock.Lost()},
+		AppVersion:      version,
+		MeterProvider:   meter,
+		Log:             log,
+		DownloadThreads: cfg.Download.Threads,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return client, nil
+}
+
+// newDownloadWorker opens the storage root, refusing a root without its
+// marker or not writable, and builds the download worker with retention
+// on it. Starting it first checks the marker's root ID against MySQL. The
+// worker and retention write and delete nothing once the instance lock is
+// lost.
+func newDownloadWorker(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error) {
+	store, err := filestore.Open(filestore.Config{
+		Root:         cfg.Storage.Root,
+		InitRoot:     cfg.Storage.InitRoot,
+		MaxFileBytes: cfg.Storage.MaxFileBytes,
+		MinFreeBytes: cfg.Storage.MinFreeBytes,
+		Log:          log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	docs := mysqlrepo.NewDocumentStore(db)
+	retention, err := service.NewRetention(service.RetentionConfig{
+		Store:                      store,
+		Documents:                  docs,
+		ThresholdPercent:           cfg.Storage.EvictThresholdPercent,
+		MinFreeBytes:               cfg.Storage.MinFreeBytes,
+		MaxFileBytes:               cfg.Storage.MaxFileBytes,
+		CapacityBytes:              cfg.Storage.CapacityBytes,
+		MaxEvictBytesPerRun:        cfg.Storage.EvictMaxBytesPerRun,
+		MaxEvictFilesPerRun:        cfg.Storage.EvictMaxFilesPerRun,
+		ReconcileMaxMissingPercent: cfg.Storage.ReconcileMaxMissingPercent,
+		ReconcileMinMissing:        cfg.Storage.ReconcileMinMissing,
+		AllowMassReconcile:         cfg.Storage.AllowMassReconcile,
+		Fence:                      lock.Lost(),
+		Log:                        log,
+	})
+	if err != nil {
+		return nil, errors.Join(err, store.Close())
+	}
+	w, err := worker.New(worker.Config{
+		Documents:       docs,
+		Files:           store,
+		Telegram:        client,
+		AccessHashes:    mysqlrepo.NewUpdateStateStore(db),
+		Login:           login,
+		Retention:       retention,
+		MaxAttempts:     cfg.Download.MaxAttempts,
+		BreakerFailures: cfg.Download.BreakerFailures,
+		Fence:           lock.Lost(),
+		Log:             log,
+	})
+	if err != nil {
+		return nil, errors.Join(err, store.Close())
+	}
+	return &downloads{worker: w, store: store, roots: mysqlrepo.NewStorageRootStore(db), initRoot: cfg.Storage.InitRoot}, nil
+}
+
+// downloads checks the storage root's identity before the worker starts,
+// and closes the root after the worker stops.
+type downloads struct {
+	worker   downloadWorker
+	store    *filestore.Store
+	roots    service.StorageRoots
+	initRoot bool
+}
+
+// downloadWorker is the part of *worker.Worker downloads uses.
+type downloadWorker interface {
+	Start(ctx context.Context) error
+	Shutdown(ctx context.Context) error
+}
+
+var _ downloadWorker = (*worker.Worker)(nil)
+
+func (d *downloads) Start(ctx context.Context) error {
+	// Before recovery, which marks missing files evicted: a different
+	// storage mounted in place must be refused, not reconciled.
+	if err := service.VerifyStorageRoot(ctx, d.roots, d.store.RootID(), d.initRoot); err != nil {
+		return errors.Join(err, d.store.Close())
+	}
+	if err := d.worker.Start(ctx); err != nil {
+		return errors.Join(err, d.store.Close())
+	}
+	return nil
+}
+
+func (d *downloads) Shutdown(ctx context.Context) error {
+	err := d.worker.Shutdown(ctx)
+	if err != nil {
+		// The worker may still use the root; leave it open.
+		return err
+	}
+	return d.store.Close()
 }
 
 // mysqlSessionStore is the part of *mysqlrepo.SessionStore the client uses.

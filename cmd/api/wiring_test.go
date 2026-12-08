@@ -2,8 +2,17 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"log/slog"
+	"slices"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/repository/filestore"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
 
 	mysqlrepo "github.com/martinezsaweczko/telegram-download-golang/internal/repository/mysql"
 	tgclient "github.com/martinezsaweczko/telegram-download-golang/internal/telegram"
@@ -76,4 +85,108 @@ func TestAccountKeyPrefix(t *testing.T) {
 			t.Errorf("accountKeyPrefix(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+func TestStorageMarkerNamesMatch(t *testing.T) {
+	// The flag help names the marker; the file store enforces it.
+	var b strings.Builder
+	config.Usage(&b)
+	if !strings.Contains(b.String(), filestore.MarkerName) {
+		t.Errorf("usage does not name the marker %s", filestore.MarkerName)
+	}
+}
+
+func TestNewDownloadWorkerRefusesAnUninitializedRoot(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	db := sql.OpenDB(blockingConnector{release: release})
+	t.Cleanup(func() { _ = db.Close() })
+	ev := &eventLog{}
+	lock := &fakeLock{ev: ev, lost: make(chan struct{})}
+	client := newFakeClient(ev)
+	login, err := service.NewLoginService(service.LoginServiceConfig{
+		Telegram: client, CodeExpiry: time.Minute, CodeInterval: time.Minute, MaxAttempts: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Storage: config.StorageConfig{
+			Root: t.TempDir(), MaxFileBytes: 1 << 20, EvictThresholdPercent: 90,
+			EvictMaxFilesPerRun: 1000, ReconcileMaxMissingPercent: 20, ReconcileMinMissing: 10,
+		},
+		Download: config.DownloadConfig{Threads: 2, MaxAttempts: 5, BreakerFailures: 5},
+	}
+	log := slog.New(slog.DiscardHandler)
+
+	if _, err := newDownloadWorker(db, cfg, log, lock, client, login); !errors.Is(err, filestore.ErrNotInitialized) {
+		t.Fatalf("newDownloadWorker() without marker error = %v, want ErrNotInitialized", err)
+	}
+
+	cfg.Storage.InitRoot = true
+	w, err := newDownloadWorker(db, cfg, log, lock, client, login)
+	if err != nil {
+		t.Fatalf("newDownloadWorker(init) error = %v", err)
+	}
+	if err := w.Shutdown(t.Context()); err != nil {
+		t.Errorf("Shutdown() of a worker never started error = %v", err)
+	}
+}
+
+type fakeRoots struct {
+	id       string
+	recorded []string
+}
+
+func (f *fakeRoots) RecordedRootID(context.Context) (string, bool, error) {
+	return f.id, f.id != "", nil
+}
+
+func (f *fakeRoots) RecordRootID(_ context.Context, id string) error {
+	if f.id != "" {
+		return service.ErrStorageRootConflict
+	}
+	f.id = id
+	f.recorded = append(f.recorded, id)
+	return nil
+}
+
+type startRecorder struct{ started bool }
+
+func (s *startRecorder) Start(context.Context) error    { s.started = true; return nil }
+func (s *startRecorder) Shutdown(context.Context) error { return nil }
+
+// The worker starts only on the storage root recorded in MySQL; the first
+// start with -storage-init-root records it.
+func TestDownloadsVerifiesTheStorageRootBeforeStarting(t *testing.T) {
+	open := func(t *testing.T) *filestore.Store {
+		t.Helper()
+		s, err := filestore.Open(filestore.Config{Root: t.TempDir(), InitRoot: true, MaxFileBytes: 1 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	t.Run("init records the root", func(t *testing.T) {
+		store := open(t)
+		roots, w := &fakeRoots{}, &startRecorder{}
+		d := &downloads{worker: w, store: store, roots: roots, initRoot: true}
+		if err := d.Start(t.Context()); err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		if !w.started || !slices.Equal(roots.recorded, []string{store.RootID()}) {
+			t.Errorf("started %v, recorded %v", w.started, roots.recorded)
+		}
+		_ = d.Shutdown(t.Context())
+	})
+	t.Run("another root is refused", func(t *testing.T) {
+		roots, w := &fakeRoots{id: "ffffffffffffffffffffffffffffffff"}, &startRecorder{}
+		d := &downloads{worker: w, store: open(t), roots: roots, initRoot: true}
+		if err := d.Start(t.Context()); !errors.Is(err, service.ErrStorageRootMismatch) {
+			t.Fatalf("Start() error = %v, want ErrStorageRootMismatch", err)
+		}
+		if w.started {
+			t.Error("the worker started on another storage")
+		}
+	})
 }

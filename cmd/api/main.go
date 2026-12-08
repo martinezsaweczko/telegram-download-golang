@@ -34,6 +34,7 @@ import (
 	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
 	mysqlrepo "github.com/martinezsaweczko/telegram-download-golang/internal/repository/mysql"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/server"
 )
 
@@ -108,6 +109,20 @@ func runWith(parent context.Context, args []string, lookupEnv func(string) (stri
 		"telegram_login_code_expiry", cfg.Telegram.LoginCodeExpiry,
 		"telegram_login_code_interval", cfg.Telegram.LoginCodeInterval,
 		"telegram_login_max_attempts", cfg.Telegram.LoginMaxAttempts,
+		"storage_root", cfg.Storage.Root,
+		"storage_init_root", cfg.Storage.InitRoot,
+		"storage_max_file_bytes", cfg.Storage.MaxFileBytes,
+		"storage_min_free_bytes", cfg.Storage.MinFreeBytes,
+		"storage_evict_threshold_percent", cfg.Storage.EvictThresholdPercent,
+		"storage_capacity_bytes", cfg.Storage.CapacityBytes,
+		"storage_evict_max_bytes_per_run", cfg.Storage.EvictMaxBytesPerRun,
+		"storage_evict_max_files_per_run", cfg.Storage.EvictMaxFilesPerRun,
+		"storage_reconcile_max_missing_percent", cfg.Storage.ReconcileMaxMissingPercent,
+		"storage_reconcile_min_missing", cfg.Storage.ReconcileMinMissing,
+		"storage_allow_mass_reconcile", cfg.Storage.AllowMassReconcile,
+		"download_threads", cfg.Download.Threads,
+		"download_max_attempts", cfg.Download.MaxAttempts,
+		"download_breaker_failures", cfg.Download.BreakerFailures,
 		"address", cfg.Server.Address,
 		"port", cfg.Server.Port,
 		"shutdown_timeout", cfg.Server.ShutdownTimeout,
@@ -129,8 +144,8 @@ func runWith(parent context.Context, args []string, lookupEnv func(string) (stri
 	defer stop()
 
 	// One deadline for the whole shutdown, fixed when the signal arrives
-	// (or when Run returns on its own). App.Run stops HTTP, the Telegram
-	// client and the instance lock under it; then the steps below (MySQL,
+	// (or when Run returns on its own). App.Run stops HTTP, the download
+	// worker, the Telegram client and the instance lock under it; then the steps below (MySQL,
 	// telemetry) run newest first, each with only the time that remains.
 	deadline := newShutdownDeadline(cfg.Server.ShutdownTimeout, time.Now)
 	deadline.watch(ctx)
@@ -183,6 +198,9 @@ func runWith(parent context.Context, args []string, lookupEnv func(string) (stri
 		}).
 		WithTelegram(func(lock app.InstanceLock) (app.TelegramClient, error) {
 			return d.newTelegram(db, cfg, log, observabilityInst.MeterProvider, lock)
+		}).
+		WithDownloads(func(lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error) {
+			return d.newDownloads(db, cfg, log, lock, client, login)
 		})
 
 	if d.started != nil {

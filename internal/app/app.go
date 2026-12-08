@@ -60,11 +60,12 @@ type InstanceLock interface {
 // (for example because another instance holds it).
 type LockAcquirer func(ctx context.Context) (InstanceLock, error)
 
-// TelegramClient is the Telegram client: the login operations, its status
-// and its lifecycle.
+// TelegramClient is the Telegram client: the login operations, its status,
+// file access and its lifecycle.
 type TelegramClient interface {
 	service.TelegramAuth
 	service.TelegramConnection
+	service.TelegramFiles
 	// Start connects; ctx bounds the startup only.
 	Start(ctx context.Context) error
 	// Stop stops the client without waiting.
@@ -81,6 +82,21 @@ type TelegramClient interface {
 // instance lock is held, so a second instance never creates one. The
 // client must stop persisting its session once lock.Lost is closed.
 type TelegramFactory func(lock InstanceLock) (TelegramClient, error)
+
+// DownloadWorker processes the download queue.
+type DownloadWorker interface {
+	// Start recovers from a previous run and starts processing in the
+	// background under ctx.
+	Start(ctx context.Context) error
+	// Shutdown stops claiming, requeues the download in progress and waits
+	// until ctx ends.
+	Shutdown(ctx context.Context) error
+}
+
+// DownloadsFactory builds the download worker once the instance lock is
+// held and the client and login service run. The worker must stop writing
+// once lock.Lost is closed.
+type DownloadsFactory func(lock InstanceLock, client TelegramClient, login *service.LoginService) (DownloadWorker, error)
 
 // Handlers groups the HTTP handlers registered by the application.
 type Handlers struct {
@@ -107,6 +123,7 @@ type App struct {
 	basePath    string
 	acquireLock LockAcquirer
 	newTelegram TelegramFactory
+	newWorker   DownloadsFactory
 	login       *service.LoginService
 	now         func() time.Time
 	deadline    func() time.Time
@@ -165,6 +182,13 @@ func (app *App) WithTelegram(factory TelegramFactory) *App {
 	return app
 }
 
+// WithDownloads sets the download worker factory and returns the app
+// instance for chaining. Without it no downloads run.
+func (app *App) WithDownloads(factory DownloadsFactory) *App {
+	app.newWorker = factory
+	return app
+}
+
 // WithClock sets the clock of the login state machine and returns the app
 // instance for chaining. The default is time.Now.
 func (app *App) WithClock(now func() time.Time) *App {
@@ -203,10 +227,11 @@ func (app *App) setReady() {
 // fails, the Telegram client stops, or the instance lock is lost.
 //
 // Start order: acquire the instance lock, start the Telegram client, check
-// its authorization, then start HTTP. When the lock is held elsewhere Run
-// fails before any Telegram client exists. Shutdown runs in reverse under
-// one deadline: clear readiness, stop HTTP, cancel login steps, stop the
-// client, release the lock. MySQL and telemetry are closed by the caller
+// its authorization, start the download worker, then start HTTP. When the
+// lock is held elsewhere Run fails before any Telegram client exists.
+// Shutdown runs in reverse under one deadline: clear readiness, stop HTTP
+// (intake), stop the download worker (which requeues the download in
+// progress), cancel login steps, stop the client, release the lock. MySQL and telemetry are closed by the caller
 // after Run returns.
 //
 // The lock is watched from the moment it is acquired until Run returns.
@@ -273,6 +298,20 @@ func (app *App) Run(ctx context.Context) error {
 	st.login = app.login
 	if guard.isLost() {
 		return st.stop(ctx, nil)
+	}
+
+	if app.newWorker != nil {
+		worker, err := app.newWorker(lock, client, app.login)
+		if err != nil {
+			return st.stop(ctx, fmt.Errorf("creating the download worker: %w", err))
+		}
+		if err := worker.Start(runCtx); err != nil {
+			return st.stop(ctx, fmt.Errorf("starting the download worker: %w", err))
+		}
+		st.worker = worker
+		if guard.isLost() {
+			return st.stop(ctx, nil)
+		}
 	}
 
 	// Initialize handlers and register routes before starting the server
@@ -397,6 +436,7 @@ type stopper struct {
 	guard       *lockGuard
 	client      TelegramClient
 	login       *service.LoginService
+	worker      DownloadWorker
 	httpStarted bool
 }
 
@@ -432,6 +472,14 @@ func (s *stopper) stop(ctx context.Context, cause error) error {
 			errs = append(errs, fmt.Errorf("stopping the HTTP server: %w", err))
 		} else {
 			app.log.Info("Server shut down gracefully")
+		}
+	}
+	if s.worker != nil {
+		if err := s.worker.Shutdown(sctx); err != nil {
+			app.log.Error("Error stopping the download worker", "error", err)
+			errs = append(errs, fmt.Errorf("stopping the download worker: %w", err))
+		} else {
+			app.log.Info("Download worker stopped")
 		}
 	}
 	if s.login != nil {

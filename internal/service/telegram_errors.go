@@ -35,6 +35,7 @@ func (e *ClientError) Error() string {
 var telegramSentinels = []error{
 	ErrPasswordNeeded, ErrInvalidCode, ErrCodeExpired, ErrInvalidPassword,
 	ErrInvalidPhone, ErrPhoneBanned, ErrSignUpRequired, ErrAccountFrozen,
+	ErrHashMismatch, ErrChannelNotReadable,
 }
 
 // LogError returns a log attribute named "error" for an error from a
@@ -60,6 +61,14 @@ func LogError(err error) slog.Attr {
 	var flood *FloodWaitError
 	if errors.As(err, &flood) {
 		attrs = append(attrs, slog.Duration("flood_wait", flood.Wait))
+	}
+	var incomplete *IncompleteDownloadError
+	if errors.As(err, &incomplete) {
+		attrs = append(attrs, slog.Int64("written", incomplete.Written), slog.Int64("want", incomplete.Want))
+	}
+	var verdict *VerdictError
+	if errors.As(err, &verdict) {
+		attrs = append(attrs, slog.String("verdict", string(verdict.Verdict)))
 	}
 	var client *ClientError
 	if errors.As(err, &client) {

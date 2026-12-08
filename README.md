@@ -2,7 +2,7 @@
 
 A Go service that downloads PDFs and other files from Telegram channels, signed in as the owner's regular Telegram account. REST calls start download jobs, and subscribed channels are watched for new posts.
 
-> **Status:** Telegram login and the client lifecycle work; downloads, channels and storage are being built. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
+> **Status:** Telegram login, the client lifecycle, file storage, the download worker and retention work; channels, backfill jobs and the live watcher are being built, so nothing queues documents yet. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
 
 [![CI](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml)
@@ -13,12 +13,12 @@ A Go service that downloads PDFs and other files from Telegram channels, signed 
 
 - Telegram user login (code, 2FA password) through authenticated endpoints, with the session stored encrypted in MySQL. The phone number comes from configuration only.
 - A MySQL lock keeps a single instance per account: a second instance refuses to start, and an instance that loses the lock, at any point, stops its Telegram client at once, stops writing the session, and exits.
+- A download worker takes queued documents one at a time, refetches each message so no stored file reference is used, skips content-protected channels and messages, and downloads with hash verification into the storage mount. Files appear atomically; failures retry with backoff.
+- Size-based retention: above a usage threshold the oldest downloads are deleted. See [Storage and retention](#storage-and-retention).
 
 ## Planned
 
 - Backfill jobs per channel and live downloads of new posts, filtered by file type.
-- Files written atomically to a CephFS mount, deduplicated and resumable.
-- Content-protected channels are skipped, as Telegram requires.
 
 Built on [`gotd/td`](https://github.com/gotd/td) (pure Go, no cgo) and MySQL 8.4. It runs as a **single replica**: Telegram invalidates a session that is used from two processes at once.
 
@@ -143,12 +143,47 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-telegram-login-code-requests-per-day` | `APP_TELEGRAM_LOGIN_CODE_REQUESTS_PER_DAY` | `10` | Code requests allowed in any 24 hours (at least the hourly cap) |
 | `-telegram-login-wrong-guesses-per-day` | `APP_TELEGRAM_LOGIN_WRONG_GUESSES_PER_DAY` | `15` | Wrong codes and passwords together allowed in any 24 hours, across all codes |
 | `-telegram-auth-check-interval` | `APP_TELEGRAM_AUTH_CHECK_INTERVAL` | `15m0s` | How often an authorized session is checked with Telegram; a session that is no longer authorized becomes `failed` / `auth_lost` |
+| `-storage-root` | `APP_STORAGE_ROOT` | `/data/downloads` | Absolute path of the download storage (the CephFS mount). It must hold the marker file `.telegram-download-golang-root`; see [Storage and retention](#storage-and-retention) |
+| `-storage-init-root` | `APP_STORAGE_INIT_ROOT` | `false` | Create the marker file with a new root ID and record the ID in MySQL. Refuses a root holding anything but the marker. Use it once, on the first start with a new, empty storage, then turn it off |
+| `-storage-max-file-bytes` | `APP_STORAGE_MAX_FILE_BYTES` | `2147483648` (2 GiB) | Largest document downloaded. Larger ones are marked `failed` with reason `too_large` and never retried. 2 GiB covers what an account without Premium can upload (2000 MiB) |
+| `-storage-min-free-bytes` | `APP_STORAGE_MIN_FREE_BYTES` | `1073741824` (1 GiB) | Space always left available on the storage |
+| `-storage-evict-threshold-percent` | `APP_STORAGE_EVICT_THRESHOLD_PERCENT` | `90` | Usage (1 to 99 %) above which the oldest downloads are deleted |
+| `-storage-capacity-bytes` | `APP_STORAGE_CAPACITY_BYTES` | `0` (off) | Capacity the threshold applies to when the storage shares its file system; see [Storage and retention](#storage-and-retention) |
+| `-storage-evict-max-bytes-per-run` | `APP_STORAGE_EVICT_MAX_BYTES_PER_RUN` | `0` (10 % of the capacity) | Bytes one eviction run may delete |
+| `-storage-evict-max-files-per-run` | `APP_STORAGE_EVICT_MAX_FILES_PER_RUN` | `1000` | Files one eviction run may delete |
+| `-storage-reconcile-max-missing-percent` | `APP_STORAGE_RECONCILE_MAX_MISSING_PERCENT` | `20` | Share (1 to 100 %) of downloaded files that may be missing at startup before the start is refused |
+| `-storage-reconcile-min-missing` | `APP_STORAGE_RECONCILE_MIN_MISSING` | `10` | Missing downloaded files always accepted at startup; the start is refused only above both this count and the share |
+| `-storage-allow-mass-reconcile` | `APP_STORAGE_ALLOW_MASS_RECONCILE` | `false` | Start anyway and mark every missing file `evicted`. For one start, after checking the storage |
+| `-download-threads` | `APP_DOWNLOAD_THREADS` | `2` | Parallel part requests per download (1 to 4) |
+| `-download-max-attempts` | `APP_DOWNLOAD_MAX_ATTEMPTS` | `5` | Tries per document before it is marked `failed` (1 to 100) |
+| `-download-breaker-failures` | `APP_DOWNLOAD_BREAKER_FAILURES` | `5` | Consecutive failed downloads, across documents and not counting flood waits, that pause the worker: 1 minute, doubling up to 30 |
 
 **Secrets:** flags are visible to every user of the host in the process list. In production, pass the DSN, the session key, the `api_hash` and the phone number through the `_FILE` settings (mounted secrets) or environment variables, never as flags. Secret files are limited to 4 KiB; a file readable by group or others still loads (Kubernetes mounts default to `0644`) but logs a warning naming the file. A session key that is one byte repeated (such as all zeros) is refused. Logs show only the DSN's host, port and database, and secrets print as `[REDACTED]`. Losing the session key means logging in to Telegram again.
 
 MySQL, the session key and the Telegram credentials are required: the service refuses to start without them. At startup it connects to MySQL, applies migrations, takes the single-instance lock, connects to Telegram and only then serves HTTP. The MySQL connection enforces `parseTime`, UTC (`loc` and `time_zone`), `utf8mb4`, a strict `sql_mode`, server-side placeholders, and no multi-statement queries, local-file loading or cleartext passwords, whatever the DSN says.
 
 **TLS:** a TCP connection to anything other than loopback (`127.0.0.0/8`, `::1`, `localhost`) needs TLS, or startup fails. Use `tls=true` in the DSN, which verifies the server certificate against the system roots. `tls=skip-verify` encrypts but accepts any certificate, so prefer `tls=true`. `tls=preferred` is refused because it falls back to plain text. Unix sockets need no TLS. `-mysql-allow-insecure-transport` disables the check.
+
+## Storage and retention
+
+Downloads go to `-storage-root`, the CephFS mount in production. Each file is stored as `<channel_id>/<message_id>-<document_id>.<ext>`, built from IDs only; the extension comes from the MIME type, or from the original name when that extension is one the MIME table uses (`pdf`, `epub`, `djvu`, ...), and is `bin` otherwise. The original name is kept only in MySQL. Files are written to `.tmp/` on the same mount, fsynced, checked against the document size and their SHA-256, and only then renamed into place, so readers never see a partial file.
+
+**Marker file:** the root must contain `.telegram-download-golang-root`. Without it the service refuses to start, so nothing is ever written into the empty directory under a mount that failed. The marker holds a random root ID, also recorded in MySQL (`storage_roots`); a marker whose ID differs from the recorded one, such as another storage mounted in place or a database pointed at another storage, is refused before anything is reconciled or deleted. On the first start with a new, empty storage, set `-storage-init-root` once: it refuses a root that holds anything but the marker, creates the marker, and records its ID when MySQL has none yet. Then turn it off.
+
+**Permissions:** the container runs as the distroless `nonroot` user (UID 65532). The mount must be writable by that UID (for example, owned by it, or by a group the pod joins through `fsGroup`); the service checks this at startup by creating and removing a file in `.tmp/`.
+
+**Eviction:** before each download the service measures the usage of the root. When the usage plus the next document would pass `-storage-evict-threshold-percent`, or leave less than `-storage-min-free-bytes`, it deletes its own oldest downloads (by download time) and marks them `evicted` in MySQL, so they are never downloaded again. It never deletes the file it has just downloaded, nor anything that is not a downloaded file. When nothing is left to evict and the storage is still too full, downloading pauses for 10 minutes and the document waits in the queue. A document larger than the threshold allows on an empty storage, or than `-storage-max-file-bytes`, is marked `failed` (`too_large`).
+
+Usage is measured in one of two modes:
+
+- **statfs (default):** the file system usage of the root. Use it when the storage is a device or a CephFS directory with its own quota, so `statfs` reports that size.
+- **Capacity (`-storage-capacity-bytes` set):** for a storage that shares a larger file system. The threshold applies to the configured capacity, and usage is the smaller of the `statfs` usage and the total size of the downloaded documents in MySQL. Available space never exceeds the capacity left, nor what `statfs` reports.
+
+The usage is measured once per download: during eviction, and after the download, it is estimated from the sizes deleted and downloaded, because CephFS can report freed space late. One eviction run (before and after one download) deletes at most `-storage-evict-max-files-per-run` files and stops once it reached `-storage-evict-max-bytes-per-run` bytes, so a wrong measure cannot empty the storage; if that is not enough, downloading pauses as when the storage is full. Eviction stops at once when the instance lock is lost or the service shuts down. A downloaded document whose stored path is missing or invalid is marked `failed` (`bad_path`) and skipped.
+
+On startup the service checks the root ID, returns interrupted downloads to the queue, removes its own stale temporary files from `.tmp/` and marks `evicted` any downloaded document whose file is missing. If more than `-storage-reconcile-max-missing-percent` of them, and more than `-storage-reconcile-min-missing`, are missing, it marks nothing and refuses to start: that points at a wrong or damaged mount. Check the storage, then start once with `-storage-allow-mass-reconcile` if the files are really gone.
+
+**Failures:** a document that is skipped (protected content, deleted message) or failed never leaves a file behind, even one an earlier attempt stored. A download interrupted by a disconnection, a flood wait, a full storage or a shutdown does not use up an attempt. An outcome that cannot be written to MySQL is retried for a few seconds; if it still fails, the document is returned to the queue by a later sweep. After `-download-breaker-failures` failures in a row the worker pauses. `last_error` and the logs hold only an error class, such as `storage_io`, `db`, `hash_mismatch`, `size_mismatch` or `telegram:FILE_REFERENCE_EXPIRED`, never file paths or driver messages.
 
 ## Endpoints
 

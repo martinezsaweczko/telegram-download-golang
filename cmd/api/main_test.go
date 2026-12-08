@@ -127,7 +127,10 @@ func TestRunServesUntilSIGTERM(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("run() did not return after SIGTERM")
 	}
-	want := []string{"mysql.open", "lock.acquire", "telegram.new", "telegram.start", "telegram.shutdown", "lock.release"}
+	want := []string{
+		"mysql.open", "lock.acquire", "telegram.new", "telegram.start", "downloads.new", "downloads.start",
+		"downloads.shutdown", "telegram.shutdown", "lock.release",
+	}
 	if got := f.ev.get(); !slices.Equal(got, want) {
 		t.Errorf("lifecycle = %v, want %v", got, want)
 	}

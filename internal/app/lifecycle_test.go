@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,11 @@ func runLifecycle(t *testing.T, tg *fakeTelegram) *lifecycle {
 
 func runLifecycleWith(t *testing.T, tg *fakeTelegram, setup func(*recordingServer)) *lifecycle {
 	t.Helper()
+	return runLifecycleWithWorker(t, tg, setup, nil)
+}
+
+func runLifecycleWithWorker(t *testing.T, tg *fakeTelegram, setup func(*recordingServer), worker *fakeWorker) *lifecycle {
+	t.Helper()
 	cfg := testConfig(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv := &recordingServer{
@@ -75,6 +81,9 @@ func runLifecycleWith(t *testing.T, tg *fakeTelegram, setup func(*recordingServe
 		WithLog(log).
 		WithObservability(&observability.ObservabilityInst{Trace: tracenoop.NewTracerProvider(), MeterProvider: metricnoop.NewMeterProvider()}).
 		WithBasePath("/api/v1"))
+	if worker != nil {
+		a = tg.installWorker(a, worker)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &lifecycle{app: a, srv: srv, tg: tg, cfg: cfg, done: make(chan error, 1), stop: cancel}
 	go func() { l.done <- a.Run(ctx) }()
@@ -120,6 +129,44 @@ func TestRunStartsAndStopsInOrder(t *testing.T) {
 		"http.stop", "telegram.shutdown", "lock.release",
 	}
 	if got := l.tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v", got, want)
+	}
+}
+
+func TestRunStartsTheWorkerAfterLoginAndStopsItBeforeTheClient(t *testing.T) {
+	tg := newFakeTelegram()
+	worker := &fakeWorker{ev: tg.ev}
+	l := runLifecycleWithWorker(t, tg, nil, worker)
+	l.waitReady(t)
+	l.stop()
+	if err := l.wait(t); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "downloads.new", "downloads.start", "http.start",
+		"http.stop", "downloads.shutdown", "telegram.shutdown", "lock.release",
+	}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v", got, want)
+	}
+	if worker.lock != app.InstanceLock(tg.lock) || worker.login == nil {
+		t.Error("the worker factory did not get the lock and the login service")
+	}
+}
+
+func TestRunFailsWhenTheWorkerCannotStart(t *testing.T) {
+	tg := newFakeTelegram()
+	worker := &fakeWorker{ev: tg.ev, startErr: errors.New("storage marker missing")}
+	l := runLifecycleWithWorker(t, tg, nil, worker)
+	err := l.wait(t)
+	if err == nil || !strings.Contains(err.Error(), "storage marker missing") {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "downloads.new", "downloads.start",
+		"telegram.shutdown", "lock.release",
+	}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, want) {
 		t.Errorf("lifecycle = %v\nwant        %v", got, want)
 	}
 }
