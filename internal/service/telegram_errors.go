@@ -35,7 +35,7 @@ func (e *ClientError) Error() string {
 var telegramSentinels = []error{
 	ErrPasswordNeeded, ErrInvalidCode, ErrCodeExpired, ErrInvalidPassword,
 	ErrInvalidPhone, ErrPhoneBanned, ErrSignUpRequired, ErrAccountFrozen,
-	ErrHashMismatch, ErrChannelNotReadable,
+	ErrHashMismatch, ErrChannelNotReadable, ErrChannelNotJoined, ErrTelegramChannelNotFound, ErrNotAChannel,
 }
 
 // LogError returns a log attribute named "error" for an error from a

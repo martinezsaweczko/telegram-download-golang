@@ -151,10 +151,22 @@ func (f *fakeRoots) RecordRootID(_ context.Context, id string) error {
 	return nil
 }
 
-type startRecorder struct{ started bool }
+type startRecorder struct {
+	started bool
+	woken   int
+}
 
 func (s *startRecorder) Start(context.Context) error    { s.started = true; return nil }
 func (s *startRecorder) Shutdown(context.Context) error { return nil }
+func (s *startRecorder) Wake()                          { s.woken++ }
+
+func TestDownloadsForwardsWake(t *testing.T) {
+	w := &startRecorder{}
+	(&downloads{worker: w}).Wake()
+	if w.woken != 1 {
+		t.Errorf("woken %d times, want 1", w.woken)
+	}
+}
 
 // The worker starts only on the storage root recorded in MySQL; the first
 // start with -storage-init-root records it.
@@ -189,4 +201,33 @@ func TestDownloadsVerifiesTheStorageRootBeforeStarting(t *testing.T) {
 			t.Error("the worker started on another storage")
 		}
 	})
+}
+
+// memAccessHashes is a ChannelAccessHashStore in memory.
+type memAccessHashes struct{ m map[int64]int64 }
+
+func (h *memAccessHashes) GetChannelAccessHash(_ context.Context, _, channelID int64) (int64, bool, error) {
+	v, ok := h.m[channelID]
+	return v, ok, nil
+}
+
+func (h *memAccessHashes) SetChannelAccessHash(_ context.Context, _, channelID, hash int64) error {
+	h.m[channelID] = hash
+	return nil
+}
+
+func TestAccessHashesRefuseWritesAfterTheLockIsLost(t *testing.T) {
+	store := &memAccessHashes{m: map[int64]int64{}}
+	lost := make(chan struct{})
+	f := fencedAccessHashes{store: store, lost: lost}
+	if err := f.SetChannelAccessHash(t.Context(), 1, 10, 100); err != nil {
+		t.Fatal(err)
+	}
+	close(lost)
+	if err := f.SetChannelAccessHash(t.Context(), 1, 10, 200); !errors.Is(err, errAccessHashWriteRefused) {
+		t.Fatalf("Set after loss error = %v", err)
+	}
+	if v, ok, err := f.GetChannelAccessHash(t.Context(), 1, 10); err != nil || !ok || v != 100 {
+		t.Errorf("Get = %d %v %v, want the hash stored before the loss", v, ok, err)
+	}
 }

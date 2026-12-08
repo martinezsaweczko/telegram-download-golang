@@ -1,5 +1,132 @@
 basePath: /api/v1
 definitions:
+  model.BackfillRequest:
+    properties:
+      from_message_id:
+        example: 1
+        type: integer
+      to_message_id:
+        example: 5000
+        type: integer
+    type: object
+  model.Channel:
+    properties:
+      backfill_cursor_message_id:
+        description: BackfillCursorMessageID is the oldest message a backfill reached.
+        type: integer
+      channel_id:
+        example: 1234567890
+        type: integer
+      created_at:
+        type: string
+      enabled:
+        type: boolean
+      mime_types:
+        example:
+        - application/pdf
+        items:
+          type: string
+        type: array
+      title:
+        example: Papers
+        type: string
+      updated_at:
+        type: string
+      username:
+        example: papers
+        type: string
+    type: object
+  model.ChannelList:
+    properties:
+      channels:
+        items:
+          $ref: '#/definitions/model.Channel'
+        type: array
+    type: object
+  model.ChannelRegistration:
+    properties:
+      channel:
+        $ref: '#/definitions/model.Channel'
+      kind:
+        enum:
+        - broadcast
+        - supergroup
+        type: string
+      protected:
+        description: |-
+          Protected is true when the channel forbids forwarding: every
+          document found in it is recorded as skipped and never downloaded.
+        type: boolean
+      warning:
+        description: Warning explains the consequence of Protected.
+        type: string
+    type: object
+  model.Document:
+    properties:
+      attempts:
+        type: integer
+      channel_id:
+        example: 1234567890
+        type: integer
+      created_at:
+        type: string
+      document_id:
+        type: integer
+      downloaded_at:
+        type: string
+      id:
+        example: 42
+        type: integer
+      last_error:
+        description: LastError is the failure reason and error class.
+        example: 'max_attempts: telegram:FILE_REFERENCE_EXPIRED'
+        type: string
+      message_id:
+        example: 1500
+        type: integer
+      mime_type:
+        example: application/pdf
+        type: string
+      next_attempt_at:
+        type: string
+      original_file_name:
+        description: OriginalFileName is the untrusted name from Telegram, for display.
+        type: string
+      sha256:
+        description: SHA256 is the hex SHA-256 of the stored file.
+        type: string
+      size_bytes:
+        type: integer
+      skip_reason:
+        description: SkipReason says why a skipped document is not downloaded.
+        example: noforwards_channel
+        type: string
+      status:
+        enum:
+        - queued
+        - downloading
+        - done
+        - skipped
+        - failed
+        - evicted
+        type: string
+      stored_path:
+        description: StoredPath is relative to the storage root.
+        example: 1234567890/1500-987654321.pdf
+        type: string
+      updated_at:
+        type: string
+    type: object
+  model.DocumentList:
+    properties:
+      documents:
+        items:
+          $ref: '#/definitions/model.Document'
+        type: array
+      next_cursor:
+        description: NextCursor, when present, is the cursor of the next page.
+        type: integer
+    type: object
   model.ErrorResponse:
     properties:
       error:
@@ -17,10 +144,92 @@ definitions:
       timestamp:
         type: string
     type: object
+  model.Job:
+    properties:
+      channel_id:
+        example: 1234567890
+        type: integer
+      created_at:
+        type: string
+      cursor_message_id:
+        description: CursorMessageID is the oldest message processed so far.
+        type: integer
+      documents_queued:
+        type: integer
+      documents_skipped:
+        type: integer
+      finished_at:
+        type: string
+      from_message_id:
+        description: |-
+          FromMessageID and ToMessageID are the bounds; absent for the oldest
+          and the newest message.
+        type: integer
+      id:
+        example: 7
+        type: integer
+      kind:
+        enum:
+        - backfill
+        type: string
+      last_error:
+        description: LastError is an error class such as channel_not_readable.
+        type: string
+      messages_scanned:
+        type: integer
+      started_at:
+        type: string
+      status:
+        enum:
+        - queued
+        - running
+        - done
+        - failed
+        - cancelled
+        type: string
+      to_message_id:
+        type: integer
+      updated_at:
+        type: string
+    type: object
+  model.JobConflictError:
+    properties:
+      job_id:
+        description: JobID is the active job.
+        type: integer
+      message:
+        type: string
+    type: object
+  model.JobList:
+    properties:
+      jobs:
+        items:
+          $ref: '#/definitions/model.Job'
+        type: array
+      next_cursor:
+        description: NextCursor, when present, is the cursor of the next page.
+        type: integer
+    type: object
   model.OKResponse:
     properties:
       status:
         type: string
+    type: object
+  model.RegisterChannelRequest:
+    properties:
+      channel:
+        description: Channel is "@username" or the numeric channel ID.
+        example: '@papers'
+        type: string
+      mime_types:
+        description: |-
+          MimeTypes are the exact MIME types to download; empty means
+          application/pdf.
+        example:
+        - application/pdf
+        items:
+          type: string
+        type: array
     type: object
   model.TelegramCodeRequest:
     properties:
@@ -28,6 +237,45 @@ definitions:
         description: 'Code is the login code: 4 to 8 digits.'
         example: "12345"
         type: string
+    type: object
+  model.TelegramDialog:
+    properties:
+      id:
+        example: 1234567890
+        type: integer
+      kind:
+        description: Kind is broadcast (a channel) or supergroup.
+        enum:
+        - broadcast
+        - supergroup
+        example: broadcast
+        type: string
+      left:
+        description: Left is true when the account is not a member.
+        type: boolean
+      protected:
+        description: |-
+          Protected is true when the channel forbids forwarding: its documents
+          are never downloaded.
+        type: boolean
+      title:
+        example: Papers
+        type: string
+      username:
+        example: papers
+        type: string
+    type: object
+  model.TelegramDialogList:
+    properties:
+      channels:
+        items:
+          $ref: '#/definitions/model.TelegramDialog'
+        type: array
+      truncated:
+        description: |-
+          Truncated is true when the account has more dialogs than one listing
+          reads (1000).
+        type: boolean
     type: object
   model.TelegramPasswordRequest:
     properties:
@@ -138,6 +386,18 @@ definitions:
       token:
         type: string
     type: object
+  model.UpdateChannelRequest:
+    properties:
+      enabled:
+        type: boolean
+      mime_types:
+        description: |-
+          MimeTypes replaces the filter; an empty list restores
+          application/pdf.
+        items:
+          type: string
+        type: array
+    type: object
   model.VersionInfo:
     properties:
       appName:
@@ -156,6 +416,373 @@ info:
   title: Telegram Download Golang
   version: "1.0"
 paths:
+  /channels:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.ChannelList'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: List the registered channels
+      tags:
+      - channels
+    post:
+      consumes:
+      - application/json
+      description: Registers a channel the account is already a member of, by @username
+        or numeric ID, with the MIME types to download (exact type/subtype values;
+        default application/pdf). A channel that forbids forwarding can be registered,
+        but all its documents are recorded as skipped; the response says so. Registering
+        does not start a backfill.
+      parameters:
+      - description: Channel and MIME types
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/model.RegisterChannelRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/model.ChannelRegistration'
+        "400":
+          description: Malformed body, channel reference or MIME type
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "404":
+          description: No channel with that username
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "409":
+          description: Already registered, not a member, not readable, or the enabled
+            channel cap is reached
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "413":
+          description: Request Entity Too Large
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "422":
+          description: Not a channel or supergroup
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "429":
+          description: 'Telegram flood wait, or the hourly cap of channel lookups:
+            see the Retry-After header'
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "502":
+          description: Telegram request failed
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "503":
+          description: Not authorized or not connected to Telegram
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: Register a channel
+      tags:
+      - channels
+  /channels/{id}:
+    delete:
+      description: 'Disables the channel and cancels its queued or running backfill.
+        Nothing is deleted: its documents and jobs stay listed, and PATCH enabled=true
+        registers it again.'
+      parameters:
+      - description: Channel ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: Unregister a channel
+      tags:
+      - channels
+    get:
+      parameters:
+      - description: Channel ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.Channel'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: Get a registered channel
+      tags:
+      - channels
+    patch:
+      consumes:
+      - application/json
+      description: Enables or disables a channel and replaces its MIME filter; absent
+        fields stay as they are, and an empty mime_types list restores application/pdf.
+        Disabling cancels the channel's queued or running backfill; enabling a disabled
+        channel counts against the enabled channel cap.
+      parameters:
+      - description: Channel ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Changes
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/model.UpdateChannelRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.Channel'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "409":
+          description: The enabled channel cap is reached
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "413":
+          description: Request Entity Too Large
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: Update a registered channel
+      tags:
+      - channels
+  /channels/{id}/backfill:
+    post:
+      consumes:
+      - application/json
+      description: 'Queues a job that walks the channel''s history from to_message_id
+        (or the newest message) down to from_message_id (or the oldest), both inclusive,
+        and records the documents matching the channel''s MIME filter for download.
+        It returns at once; poll GET /jobs/{id}. Message IDs are 1 to 2147483647.
+        A channel has at most one queued or running backfill: a second one returns
+        409 with its job_id. Within -backfill-cooldown after the channel''s last backfill
+        finished, or after a cancelled one started, it returns 429 with Retry-After.'
+      parameters:
+      - description: Channel ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Optional message range
+        in: body
+        name: request
+        schema:
+          $ref: '#/definitions/model.BackfillRequest'
+      produces:
+      - application/json
+      responses:
+        "202":
+          description: Accepted
+          schema:
+            $ref: '#/definitions/model.Job'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "404":
+          description: Channel not registered
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "409":
+          description: An active backfill exists (job_id), or the channel is disabled
+          schema:
+            $ref: '#/definitions/model.JobConflictError'
+        "413":
+          description: Request Entity Too Large
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "429":
+          description: 'Backfill cooldown: see the Retry-After header'
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: Start a backfill of a channel
+      tags:
+      - channels
+  /documents:
+    get:
+      description: 'Lists document metadata newest first: status, skip or failure
+        reason, size, MIME type and the path relative to the storage root. Pass next_cursor
+        as cursor for the next page.'
+      parameters:
+      - description: Only this channel
+        in: query
+        name: channel_id
+        type: integer
+      - description: Only this status
+        enum:
+        - queued
+        - downloading
+        - done
+        - skipped
+        - failed
+        - evicted
+        in: query
+        name: status
+        type: string
+      - description: next_cursor of the previous page
+        in: query
+        name: cursor
+        type: integer
+      - description: Page size (default 50, at most 200)
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.DocumentList'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: List documents
+      tags:
+      - documents
+  /documents/{id}:
+    get:
+      parameters:
+      - description: Document ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.Document'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: Get a document
+      tags:
+      - documents
   /dummyBusinessLogic:
     get:
       consumes:
@@ -196,6 +823,177 @@ paths:
       summary: Get health status
       tags:
       - health
+  /jobs:
+    get:
+      description: Lists jobs newest first. Pass next_cursor as cursor for the next
+        page.
+      parameters:
+      - description: Only this channel
+        in: query
+        name: channel_id
+        type: integer
+      - description: Only this status
+        enum:
+        - queued
+        - running
+        - done
+        - failed
+        - cancelled
+        in: query
+        name: status
+        type: string
+      - description: next_cursor of the previous page
+        in: query
+        name: cursor
+        type: integer
+      - description: Page size (default 50, at most 200)
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.JobList'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: List backfill jobs
+      tags:
+      - jobs
+  /jobs/{id}:
+    get:
+      description: Returns the job's status, cursor and counters. last_error holds
+        an error class, never Telegram's text.
+      parameters:
+      - description: Job ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.Job'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: Get a backfill job
+      tags:
+      - jobs
+  /jobs/{id}/cancel:
+    post:
+      description: Cancels a queued or running job. A running job stops at its next
+        page boundary; the page in flight is not recorded. Documents already queued
+        stay queued.
+      parameters:
+      - description: Job ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.Job'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "409":
+          description: The job already ended
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: Cancel a backfill job
+      tags:
+      - jobs
+  /telegram/dialogs:
+    get:
+      description: Lists the broadcast channels and supergroups among the account's
+        Telegram dialogs (the main list and the archive, at most 1000 dialogs), from
+        Telegram; a listing is reused for -dialogs-cache-ttl, and concurrent calls
+        share one request. Use it to find a channel to register. Joining a channel
+        is done in a Telegram app, never here.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/model.TelegramDialogList'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "429":
+          description: 'Telegram flood wait: see the Retry-After header'
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "502":
+          description: Telegram request failed
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+        "503":
+          description: Not authorized or not connected to Telegram
+          schema:
+            $ref: '#/definitions/model.HTTPError'
+      security:
+      - Bearer: []
+      summary: List the account's readable channels
+      tags:
+      - channels
   /telegram/login/code:
     post:
       description: Asks Telegram to send a login code to the configured account. The

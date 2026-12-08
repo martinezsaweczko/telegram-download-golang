@@ -66,6 +66,7 @@ type TelegramClient interface {
 	service.TelegramAuth
 	service.TelegramConnection
 	service.TelegramFiles
+	service.TelegramChannels
 	// Start connects; ctx bounds the startup only.
 	Start(ctx context.Context) error
 	// Stop stops the client without waiting.
@@ -91,12 +92,39 @@ type DownloadWorker interface {
 	// Shutdown stops claiming, requeues the download in progress and waits
 	// until ctx ends.
 	Shutdown(ctx context.Context) error
+	// Wake makes an idle worker look at the queue now.
+	Wake()
 }
 
 // DownloadsFactory builds the download worker once the instance lock is
 // held and the client and login service run. The worker must stop writing
 // once lock.Lost is closed.
 type DownloadsFactory func(lock InstanceLock, client TelegramClient, login *service.LoginService) (DownloadWorker, error)
+
+// BackfillRunner runs backfill jobs.
+type BackfillRunner interface {
+	// Start requeues the jobs a previous run left running and starts
+	// running jobs in the background under ctx.
+	Start(ctx context.Context) error
+	// Shutdown stops the runner at a page boundary, leaving its job queued
+	// with its cursor, and waits until ctx ends.
+	Shutdown(ctx context.Context) error
+}
+
+// Catalog is the registered channels, the backfill jobs and the documents:
+// the services behind their endpoints and the backfill runner.
+type Catalog struct {
+	Channels  handlers.ChannelService
+	Jobs      handlers.JobService
+	Documents handlers.DocumentService
+	Backfill  BackfillRunner
+}
+
+// CatalogFactory builds the catalog once the instance lock is held and the
+// client, the login service and the download worker run. downloads is nil
+// without a download worker. The runner must stop writing once lock.Lost
+// is closed.
+type CatalogFactory func(lock InstanceLock, client TelegramClient, login *service.LoginService, downloads DownloadWorker) (*Catalog, error)
 
 // Handlers groups the HTTP handlers registered by the application.
 type Handlers struct {
@@ -107,6 +135,9 @@ type Handlers struct {
 	healthHandler             *handlers.HealthHandler
 	dummyBusinessLogicHandler *handlers.DummyBusinessLogicHandler
 	telegramHandler           *handlers.TelegramHandler
+	channelsHandler           *handlers.ChannelsHandler
+	jobsHandler               *handlers.JobsHandler
+	documentsHandler          *handlers.DocumentsHandler
 }
 
 // App wires configuration, logging, observability and HTTP handlers onto a
@@ -124,6 +155,8 @@ type App struct {
 	acquireLock LockAcquirer
 	newTelegram TelegramFactory
 	newWorker   DownloadsFactory
+	newCatalog  CatalogFactory
+	catalog     *Catalog
 	login       *service.LoginService
 	now         func() time.Time
 	deadline    func() time.Time
@@ -189,6 +222,14 @@ func (app *App) WithDownloads(factory DownloadsFactory) *App {
 	return app
 }
 
+// WithCatalog sets the catalog factory and returns the app instance for
+// chaining. Without it the channel, job and document endpoints are not
+// served and no backfill runs.
+func (app *App) WithCatalog(factory CatalogFactory) *App {
+	app.newCatalog = factory
+	return app
+}
+
 // WithClock sets the clock of the login state machine and returns the app
 // instance for chaining. The default is time.Now.
 func (app *App) WithClock(now func() time.Time) *App {
@@ -227,11 +268,13 @@ func (app *App) setReady() {
 // fails, the Telegram client stops, or the instance lock is lost.
 //
 // Start order: acquire the instance lock, start the Telegram client, check
-// its authorization, start the download worker, then start HTTP. When the
-// lock is held elsewhere Run fails before any Telegram client exists.
-// Shutdown runs in reverse under one deadline: clear readiness, stop HTTP
-// (intake), stop the download worker (which requeues the download in
-// progress), cancel login steps, stop the client, release the lock. MySQL and telemetry are closed by the caller
+// its authorization, start the download worker, start the backfill runner,
+// then start HTTP. When the lock is held elsewhere Run fails before any
+// Telegram client exists. Shutdown runs in reverse under one deadline:
+// clear readiness, stop HTTP (intake), stop the backfill runner (which
+// leaves its job queued at its last checkpoint), stop the download worker
+// (which requeues the download in progress), cancel login steps, stop the
+// client, release the lock. MySQL and telemetry are closed by the caller
 // after Run returns.
 //
 // The lock is watched from the moment it is acquired until Run returns.
@@ -300,6 +343,7 @@ func (app *App) Run(ctx context.Context) error {
 		return st.stop(ctx, nil)
 	}
 
+	var downloads DownloadWorker
 	if app.newWorker != nil {
 		worker, err := app.newWorker(lock, client, app.login)
 		if err != nil {
@@ -309,6 +353,22 @@ func (app *App) Run(ctx context.Context) error {
 			return st.stop(ctx, fmt.Errorf("starting the download worker: %w", err))
 		}
 		st.worker = worker
+		downloads = worker
+		if guard.isLost() {
+			return st.stop(ctx, nil)
+		}
+	}
+
+	if app.newCatalog != nil {
+		catalog, err := app.newCatalog(lock, client, app.login, downloads)
+		if err != nil {
+			return st.stop(ctx, fmt.Errorf("creating the channel catalog: %w", err))
+		}
+		if err := catalog.Backfill.Start(runCtx); err != nil {
+			return st.stop(ctx, fmt.Errorf("starting the backfill runner: %w", err))
+		}
+		st.backfill = catalog.Backfill
+		app.catalog = catalog
 		if guard.isLost() {
 			return st.stop(ctx, nil)
 		}
@@ -437,6 +497,7 @@ type stopper struct {
 	client      TelegramClient
 	login       *service.LoginService
 	worker      DownloadWorker
+	backfill    BackfillRunner
 	httpStarted bool
 }
 
@@ -472,6 +533,16 @@ func (s *stopper) stop(ctx context.Context, cause error) error {
 			errs = append(errs, fmt.Errorf("stopping the HTTP server: %w", err))
 		} else {
 			app.log.Info("Server shut down gracefully")
+		}
+	}
+	if s.backfill != nil {
+		// Checkpoint jobs: the runner stops at a page boundary and leaves
+		// its job queued, before the download worker and the client stop.
+		if err := s.backfill.Shutdown(sctx); err != nil {
+			app.log.Error("Error stopping the backfill runner", "error", err)
+			errs = append(errs, fmt.Errorf("stopping the backfill runner: %w", err))
+		} else {
+			app.log.Info("Backfill runner stopped")
 		}
 	}
 	if s.worker != nil {

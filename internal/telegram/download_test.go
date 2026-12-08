@@ -435,3 +435,37 @@ type nopSession struct{}
 
 func (nopSession) Load(context.Context) ([]byte, error) { return nil, ErrSessionNotFound }
 func (nopSession) Store(context.Context, []byte) error  { return nil }
+
+// Every attempt refetches the message and checks both protection levels
+// before any file request: a protection set after an earlier attempt stops
+// the download.
+func TestEveryAttemptRechecksProtection(t *testing.T) {
+	data := testData()
+	f := newFakeTelegram(t)
+	answers := []*tg.MessagesChannelMessages{
+		channelMessages(false, docMessage(testDocument(int64(len(data)), "ref"), false)),
+		channelMessages(true, docMessage(testDocument(int64(len(data)), "ref"), false)),
+		channelMessages(false, docMessage(testDocument(int64(len(data)), "ref"), true)),
+	}
+	calls := 0
+	f.on(&tg.ChannelsGetMessagesRequest{}, func(bin.Encoder) (bin.Encoder, error) {
+		calls++
+		return answers[min(calls, len(answers))-1], nil
+	})
+	(&fileServer{data: data}).install(f)
+
+	if _, err := fetchAndDownload(t, f); err != nil {
+		t.Fatalf("first attempt error = %v", err)
+	}
+	files := f.count(&tg.UploadGetFileRequest{})
+	ops, _ := newTestFileOps(f)
+	for _, want := range []service.RemoteVerdict{service.VerdictNoforwardsChannel, service.VerdictNoforwardsMessage} {
+		res, err := ops.FetchDocument(t.Context(), testRef)
+		if err != nil || res.Verdict != want || res.File != nil {
+			t.Fatalf("attempt = %+v, %v; want verdict %s and no file", res, err, want)
+		}
+	}
+	if calls != 3 || f.count(&tg.UploadGetFileRequest{}) != files {
+		t.Errorf("message fetches = %d, file requests after the first attempt = %d; want 3 and none", calls, f.count(&tg.UploadGetFileRequest{})-files)
+	}
+}

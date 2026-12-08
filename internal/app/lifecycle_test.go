@@ -65,7 +65,7 @@ func runLifecycleWith(t *testing.T, tg *fakeTelegram, setup func(*recordingServe
 	return runLifecycleWithWorker(t, tg, setup, nil)
 }
 
-func runLifecycleWithWorker(t *testing.T, tg *fakeTelegram, setup func(*recordingServer), worker *fakeWorker) *lifecycle {
+func runLifecycleWithWorker(t *testing.T, tg *fakeTelegram, setup func(*recordingServer), worker *fakeWorker, extra ...func(*app.App) *app.App) *lifecycle {
 	t.Helper()
 	cfg := testConfig(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -83,6 +83,9 @@ func runLifecycleWithWorker(t *testing.T, tg *fakeTelegram, setup func(*recordin
 		WithBasePath("/api/v1"))
 	if worker != nil {
 		a = tg.installWorker(a, worker)
+	}
+	for _, f := range extra {
+		a = f(a)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &lifecycle{app: a, srv: srv, tg: tg, cfg: cfg, done: make(chan error, 1), stop: cancel}
@@ -151,6 +154,51 @@ func TestRunStartsTheWorkerAfterLoginAndStopsItBeforeTheClient(t *testing.T) {
 	}
 	if worker.lock != app.InstanceLock(tg.lock) || worker.login == nil {
 		t.Error("the worker factory did not get the lock and the login service")
+	}
+}
+
+func TestRunStartsTheBackfillAfterTheWorkerAndStopsItFirst(t *testing.T) {
+	tg := newFakeTelegram()
+	worker := &fakeWorker{ev: tg.ev}
+	backfill := &fakeBackfill{ev: tg.ev}
+	var gotDownloads app.DownloadWorker
+	l := runLifecycleWithWorker(t, tg, nil, worker, func(a *app.App) *app.App { return tg.installCatalog(a, backfill, &gotDownloads) })
+	l.waitReady(t)
+	l.stop()
+	if err := l.wait(t); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "downloads.new", "downloads.start",
+		"catalog.new", "backfill.start", "http.start",
+		"http.stop", "backfill.shutdown", "downloads.shutdown", "telegram.shutdown", "lock.release",
+	}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v", got, want)
+	}
+	if gotDownloads != app.DownloadWorker(worker) {
+		t.Error("the catalog factory did not get the download worker")
+	}
+}
+
+func TestRunFailsWhenTheBackfillCannotStart(t *testing.T) {
+	tg := newFakeTelegram()
+	backfill := &fakeBackfill{ev: tg.ev, startErr: errors.New("jobs table missing")}
+	var gotDownloads app.DownloadWorker
+	l := runLifecycleWithWorker(t, tg, nil, nil, func(a *app.App) *app.App { return tg.installCatalog(a, backfill, &gotDownloads) })
+	err := l.wait(t)
+	if err == nil || !strings.Contains(err.Error(), "jobs table missing") {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "catalog.new", "backfill.start",
+		"telegram.shutdown", "lock.release",
+	}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v", got, want)
+	}
+	if gotDownloads != nil {
+		t.Errorf("downloads = %v without a download worker, want nil", gotDownloads)
 	}
 }
 

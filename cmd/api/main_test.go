@@ -129,7 +129,8 @@ func TestRunServesUntilSIGTERM(t *testing.T) {
 	}
 	want := []string{
 		"mysql.open", "lock.acquire", "telegram.new", "telegram.start", "downloads.new", "downloads.start",
-		"downloads.shutdown", "telegram.shutdown", "lock.release",
+		"catalog.new", "backfill.start",
+		"backfill.shutdown", "downloads.shutdown", "telegram.shutdown", "lock.release",
 	}
 	if got := f.ev.get(); !slices.Equal(got, want) {
 		t.Errorf("lifecycle = %v, want %v", got, want)

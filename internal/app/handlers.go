@@ -64,6 +64,19 @@ func (app *App) initHandlers() error {
 		BasePath: app.basePath,
 	}).NewTelegramHandler()
 
+	// The channel, job and document endpoints serve the catalog.
+	if c := app.catalog; c != nil {
+		app.handlers.channelsHandler = (&handlers.ChannelsHandlerConfig{
+			Log: app.log, Channels: c.Channels, Jobs: c.Jobs, BasePath: app.basePath,
+		}).NewChannelsHandler()
+		app.handlers.jobsHandler = (&handlers.JobsHandlerConfig{
+			Log: app.log, Jobs: c.Jobs, BasePath: app.basePath,
+		}).NewJobsHandler()
+		app.handlers.documentsHandler = (&handlers.DocumentsHandlerConfig{
+			Log: app.log, Documents: c.Documents, BasePath: app.basePath,
+		}).NewDocumentsHandler()
+	}
+
 	// With authentication disabled there are no keys, no JWT service and no
 	// token handler; validate rejects the development token endpoint then.
 	if app.config.Auth.Disabled {
@@ -170,6 +183,11 @@ func (app *App) registerRoutes() error {
 	app.handlers.dummyBusinessLogicHandler.RegisterRoutes(app.server, authorizationMiddleware)
 	// A token gives access to the Telegram account: every route needs it.
 	app.handlers.telegramHandler.RegisterRoutes(app.server, authorizationMiddleware)
+	if app.handlers.channelsHandler != nil {
+		app.handlers.channelsHandler.RegisterRoutes(app.server, authorizationMiddleware)
+		app.handlers.jobsHandler.RegisterRoutes(app.server, authorizationMiddleware)
+		app.handlers.documentsHandler.RegisterRoutes(app.server, authorizationMiddleware)
+	}
 
 	app.handlers.swaggerHandler.RegisterRoutes(app.server, httpSwagger.WrapHandler)
 	return nil

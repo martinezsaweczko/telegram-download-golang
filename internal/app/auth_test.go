@@ -55,9 +55,9 @@ func startAppLogging(t *testing.T, cfg *config.Config, tg *fakeTelegram) (string
 	logs := &syncBuffer{}
 	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	srv := (&server.HTTPServerConfig{Address: "127.0.0.1", Port: 0, ReadHeaderTimeout: time.Second, Log: log}).New()
-	a := tg.install(app.NewApp(cfg).WithServer(srv).WithLog(log).
+	a := tg.installEmptyCatalog(tg.install(app.NewApp(cfg).WithServer(srv).WithLog(log).
 		WithObservability(&observability.ObservabilityInst{Trace: tracenoop.NewTracerProvider(), MeterProvider: metricnoop.NewMeterProvider()}).
-		WithBasePath("/api/v1"))
+		WithBasePath("/api/v1")))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -75,7 +75,10 @@ func startAppLogging(t *testing.T, cfg *config.Config, tg *fakeTelegram) (string
 const authDisabledWarning = "Authentication disabled"
 
 func TestProtectedRoutesFollowAuthSetting(t *testing.T) {
-	routes := []string{"/api/v1/dummyBusinessLogic", "/api/v1/telegram/status"}
+	routes := []string{
+		"/api/v1/dummyBusinessLogic", "/api/v1/telegram/status", "/api/v1/telegram/dialogs",
+		"/api/v1/channels", "/api/v1/jobs", "/api/v1/documents",
+	}
 	tests := []struct {
 		name        string
 		cfg         func(*testing.T) *config.Config
@@ -131,9 +134,9 @@ func TestRunRejectsAuthDisabledWithDevTokenEndpoint(t *testing.T) {
 	tg := newFakeTelegram()
 	log := slog.New(slog.DiscardHandler)
 	srv := (&server.HTTPServerConfig{Address: "127.0.0.1", ReadHeaderTimeout: time.Second, Log: log}).New()
-	a := tg.install(app.NewApp(cfg).WithServer(srv).WithLog(log).
+	a := tg.installEmptyCatalog(tg.install(app.NewApp(cfg).WithServer(srv).WithLog(log).
 		WithObservability(&observability.ObservabilityInst{Trace: tracenoop.NewTracerProvider(), MeterProvider: metricnoop.NewMeterProvider()}).
-		WithBasePath("/api/v1"))
+		WithBasePath("/api/v1")))
 
 	err := a.Run(context.Background())
 	if !errors.Is(err, config.ErrAuthDisabledWithDevToken) {

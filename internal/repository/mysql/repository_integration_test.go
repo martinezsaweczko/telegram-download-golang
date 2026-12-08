@@ -26,15 +26,15 @@ func TestMigrateTwiceIsNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Migrate() error = %v", err)
 	}
-	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}; !reflect.DeepEqual(first.Applied, want) || first.Version != 12 {
-		t.Errorf("first Migrate() = %+v, want applied %v at version 12", first, want)
+	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}; !reflect.DeepEqual(first.Applied, want) || first.Version != 19 {
+		t.Errorf("first Migrate() = %+v, want applied %v at version 19", first, want)
 	}
 	second, err := Migrate(t.Context(), db)
 	if err != nil {
 		t.Fatalf("second Migrate() error = %v", err)
 	}
-	if len(second.Applied) != 0 || second.Version != 12 {
-		t.Errorf("second Migrate() = %+v, want nothing applied at version 12", second)
+	if len(second.Applied) != 0 || second.Version != 19 {
+		t.Errorf("second Migrate() = %+v, want nothing applied at version 19", second)
 	}
 
 	// Every table is InnoDB with a utf8mb4 collation.
@@ -83,7 +83,7 @@ func TestFailedMigrationKeepsEarlierOnesRecorded(t *testing.T) {
 		}
 		broken[e.Name()] = &fstest.MapFile{Data: b}
 	}
-	broken["00013_broken.sql"] = &fstest.MapFile{Data: []byte(
+	broken["00020_broken.sql"] = &fstest.MapFile{Data: []byte(
 		"-- +goose NO TRANSACTION\n-- +goose Up\nCREATE TABLE broken (id BIGINT NOT NULL, PRIMARY KEY (missing_column)) ENGINE = InnoDB;\n")}
 
 	if _, err := migrate(t.Context(), db, broken); err == nil {
@@ -105,7 +105,7 @@ func TestFailedMigrationKeepsEarlierOnesRecorded(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatalf("rows: %v", err)
 	}
-	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}; !reflect.DeepEqual(applied, want) {
+	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}; !reflect.DeepEqual(applied, want) {
 		t.Errorf("recorded versions = %v, want %v", applied, want)
 	}
 	var tables int
@@ -118,8 +118,8 @@ func TestFailedMigrationKeepsEarlierOnesRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate() after the failure error = %v", err)
 	}
-	if len(report.Applied) != 0 || report.Version != 12 {
-		t.Errorf("Migrate() after the failure = %+v, want nothing applied at version 12", report)
+	if len(report.Applied) != 0 || report.Version != 19 {
+		t.Errorf("Migrate() after the failure = %+v, want nothing applied at version 19", report)
 	}
 }
 
@@ -440,7 +440,10 @@ func TestUserAccessHashes(t *testing.T) {
 func TestJobsConstraints(t *testing.T) {
 	db := migratedDB(t)
 	ctx := t.Context()
-	if _, err := db.ExecContext(ctx, "INSERT INTO channels (channel_id, title) VALUES (1, 'c')"); err != nil {
+	// One active job per channel (uq_jobs_active_channel): the accepted
+	// active jobs use channels 1 and 2, the rejected rows channel 3, so
+	// each is refused for its own CHECK.
+	if _, err := db.ExecContext(ctx, "INSERT INTO channels (channel_id, title) VALUES (1, 'c'), (2, 'c'), (3, 'c')"); err != nil {
 		t.Fatalf("insert channel: %v", err)
 	}
 	tests := []struct {
@@ -449,14 +452,16 @@ func TestJobsConstraints(t *testing.T) {
 		ok    bool
 	}{
 		{"queued job", "INSERT INTO jobs (kind, channel_id, from_message_id, to_message_id) VALUES ('backfill', 1, 1, 10)", true},
-		{"running with started_at", "INSERT INTO jobs (kind, channel_id, status, started_at, cursor_message_id) VALUES ('backfill', 1, 'running', NOW(6), 5)", true},
+		{"running with started_at", "INSERT INTO jobs (kind, channel_id, status, started_at, cursor_message_id) VALUES ('backfill', 2, 'running', NOW(6), 5)", true},
 		{"cancelled while queued", "INSERT INTO jobs (kind, channel_id, status, finished_at) VALUES ('backfill', 1, 'cancelled', NOW(6))", true},
-		{"queued with started_at", "INSERT INTO jobs (kind, channel_id, started_at) VALUES ('backfill', 1, NOW(6))", false},
-		{"running without started_at", "INSERT INTO jobs (kind, channel_id, status) VALUES ('backfill', 1, 'running')", false},
-		{"zero to_message_id", "INSERT INTO jobs (kind, channel_id, to_message_id) VALUES ('backfill', 1, 0)", false},
-		{"zero cursor", "INSERT INTO jobs (kind, channel_id, cursor_message_id) VALUES ('backfill', 1, 0)", false},
-		{"inverted range", "INSERT INTO jobs (kind, channel_id, from_message_id, to_message_id) VALUES ('backfill', 1, 10, 1)", false},
-		{"done without finished_at", "INSERT INTO jobs (kind, channel_id, status, started_at) VALUES ('backfill', 1, 'done', NOW(6))", false},
+		{"queued with started_at", "INSERT INTO jobs (kind, channel_id, started_at) VALUES ('backfill', 3, NOW(6))", false},
+		{"running without started_at", "INSERT INTO jobs (kind, channel_id, status) VALUES ('backfill', 3, 'running')", false},
+		{"zero to_message_id", "INSERT INTO jobs (kind, channel_id, to_message_id) VALUES ('backfill', 3, 0)", false},
+		{"zero cursor", "INSERT INTO jobs (kind, channel_id, cursor_message_id) VALUES ('backfill', 3, 0)", false},
+		{"inverted range", "INSERT INTO jobs (kind, channel_id, from_message_id, to_message_id) VALUES ('backfill', 3, 10, 1)", false},
+		{"done without finished_at", "INSERT INTO jobs (kind, channel_id, status, started_at) VALUES ('backfill', 3, 'done', NOW(6))", false},
+		{"second active job for a channel", "INSERT INTO jobs (kind, channel_id) VALUES ('backfill', 1)", false},
+		{"ended jobs do not count", "INSERT INTO jobs (kind, channel_id, status, finished_at) VALUES ('backfill', 2, 'done', NOW(6))", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -66,8 +66,27 @@ func (f *fakeDeps) deps() deps {
 			f.ev.add("downloads.new")
 			return fakeWorker{ev: f.ev}, nil
 		},
+		newCatalog: func(_ *sql.DB, _ *config.Config, _ *slog.Logger, _ app.InstanceLock, _ app.TelegramClient, _ *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
+			f.ev.add("catalog.new")
+			if downloads == nil {
+				return nil, errors.New("the catalog got no download worker to wake")
+			}
+			return &app.Catalog{Backfill: fakeBackfill{ev: f.ev}}, nil
+		},
 		started: func() { close(f.started) },
 	}
+}
+
+type fakeBackfill struct{ ev *eventLog }
+
+func (b fakeBackfill) Start(context.Context) error {
+	b.ev.add("backfill.start")
+	return nil
+}
+
+func (b fakeBackfill) Shutdown(context.Context) error {
+	b.ev.add("backfill.shutdown")
+	return nil
 }
 
 type fakeWorker struct{ ev *eventLog }
@@ -81,6 +100,8 @@ func (w fakeWorker) Shutdown(context.Context) error {
 	w.ev.add("downloads.shutdown")
 	return nil
 }
+
+func (w fakeWorker) Wake() {}
 
 type fakeLock struct {
 	ev   *eventLog
@@ -135,6 +156,22 @@ func (c *fakeClient) CheckPassword(context.Context, string) (service.TelegramUse
 
 func (c *fakeClient) FetchDocument(context.Context, service.DocumentRef) (service.FetchResult, error) {
 	return service.FetchResult{}, errors.New("fake: not implemented")
+}
+
+func (c *fakeClient) ListChannels(context.Context, int64) (service.DialogList, error) {
+	return service.DialogList{}, errors.New("fake: not implemented")
+}
+
+func (c *fakeClient) ResolveUsername(context.Context, int64, string) (service.TelegramChannel, error) {
+	return service.TelegramChannel{}, errors.New("fake: not implemented")
+}
+
+func (c *fakeClient) ResolveChannelID(context.Context, int64, int64) (service.TelegramChannel, error) {
+	return service.TelegramChannel{}, errors.New("fake: not implemented")
+}
+
+func (c *fakeClient) History(context.Context, service.HistoryRequest) (service.HistoryPage, error) {
+	return service.HistoryPage{}, errors.New("fake: not implemented")
 }
 
 func (c *fakeClient) AuthStatus(context.Context) (service.AuthStatus, error) {

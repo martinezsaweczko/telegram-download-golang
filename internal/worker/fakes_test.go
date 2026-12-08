@@ -494,7 +494,9 @@ type fakeLogin struct {
 	mu           sync.Mutex
 	state        service.LoginState
 	disconnected bool
-	changed      chan struct{}
+	// floodWaits are reported by the next Status calls, one each.
+	floodWaits []time.Duration
+	changed    chan struct{}
 }
 
 func newFakeLogin(state service.LoginState) *fakeLogin {
@@ -510,6 +512,9 @@ func (l *fakeLogin) Status(context.Context) service.LoginStatus {
 	}
 	if l.state == service.StateAuthorized {
 		st.User = &service.TelegramUser{ID: testUserID}
+	}
+	if len(l.floodWaits) > 0 {
+		st.FloodWait, l.floodWaits = l.floodWaits[0], l.floodWaits[1:]
 	}
 	return st
 }

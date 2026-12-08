@@ -32,6 +32,8 @@ type Config struct {
 	Telegram      TelegramConfig
 	Storage       StorageConfig
 	Download      DownloadConfig
+	Backfill      BackfillConfig
+	Channels      ChannelsConfig
 
 	// Warnings lists problems that do not stop the service, such as a
 	// secret file readable by others. The caller logs them. They never
@@ -180,6 +182,18 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.IntVar(&cfg.Download.MaxAttempts, "download-max-attempts", DefaultDownloadMaxAttempts, "Tries per document before it is marked failed")
 	fs.IntVar(&cfg.Download.BreakerFailures, "download-breaker-failures", DefaultDownloadBreakerFailures, "Consecutive download failures that pause the worker (1 minute, doubling up to 30)")
 
+	// Backfill
+	fs.IntVar(&cfg.Backfill.PageSize, "backfill-page-size", DefaultBackfillPageSize, "Messages per history request of a backfill (1-100)")
+	fs.DurationVar(&cfg.Backfill.PageDelay, "backfill-page-delay", DefaultBackfillPageDelay, "Pause between two history requests of a backfill (100ms-1h)")
+	fs.IntVar(&cfg.Backfill.BreakerFailures, "backfill-breaker-failures", DefaultBackfillBreakerFailures, "Consecutive backfill failures that pause the runner (1 minute, doubling up to 30)")
+	fs.IntVar(&cfg.Backfill.MaxJobFailures, "backfill-max-job-failures", DefaultBackfillMaxJobFailures, "Consecutive failures of one backfill job, while connected and not counting flood waits, that end it failed (1-1000)")
+	fs.DurationVar(&cfg.Backfill.Cooldown, "backfill-cooldown", DefaultBackfillCooldown, "Minimum time between a channel's finished (or cancelled, from its start) backfill and the next one (1m-168h)")
+
+	// Channels
+	fs.DurationVar(&cfg.Channels.DialogsCacheTTL, "dialogs-cache-ttl", DefaultDialogsCacheTTL, "How long a Telegram dialog listing is reused (1s-1h)")
+	fs.IntVar(&cfg.Channels.ResolvesPerHour, "channel-resolves-per-hour", DefaultChannelResolvesPerHour, "Channel lookups (registrations) allowed in any rolling hour (1-200)")
+	fs.IntVar(&cfg.Channels.MaxChannels, "max-channels", DefaultMaxChannels, "Maximum enabled channels (1-10000)")
+
 	return fs
 }
 
@@ -242,6 +256,12 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 		errs = append(errs, err)
 	}
 	if err := cfg.Download.validate(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := cfg.Backfill.validate(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := cfg.Channels.validate(); err != nil {
 		errs = append(errs, err)
 	}
 	warnings, err := cfg.MySQL.resolve()

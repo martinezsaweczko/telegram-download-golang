@@ -66,6 +66,9 @@ type Config struct {
 	// download, 1 to MaxDownloadThreads; zero means
 	// DefaultDownloadThreads.
 	DownloadThreads int
+	// AccessHashes stores the channel access hashes the client sees; the
+	// channel operations fail without it.
+	AccessHashes service.ChannelAccessHashStore
 
 	// options lets tests point the client at an in-process server.
 	options func(*td.Options)
@@ -76,6 +79,7 @@ type Config struct {
 type Client struct {
 	*authOps
 	*fileOps
+	*channelOps
 
 	client *td.Client
 	waiter *floodwait.Waiter
@@ -93,6 +97,7 @@ var (
 	_ service.TelegramAuth       = (*Client)(nil)
 	_ service.TelegramConnection = (*Client)(nil)
 	_ service.TelegramFiles      = (*Client)(nil)
+	_ service.TelegramChannels   = (*Client)(nil)
 )
 
 // New builds a client. It does not connect: call Start.
@@ -172,11 +177,13 @@ func New(cfg Config) (*Client, error) {
 	return &Client{
 		authOps: newAuthOps(client, meta, cfg.APIID, cfg.APIHash, cfg.Phone, state),
 		fileOps: newFileOps(meta, client.FileDC, cfg.DownloadThreads),
-		client:  client,
-		waiter:  waiter,
-		state:   state,
-		log:     log,
-		done:    make(chan struct{}),
+		// Channel listing, resolution and history are metadata requests.
+		channelOps: newChannelOps(meta, cfg.AccessHashes),
+		client:     client,
+		waiter:     waiter,
+		state:      state,
+		log:        log,
+		done:       make(chan struct{}),
 	}, nil
 }
 

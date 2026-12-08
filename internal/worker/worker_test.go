@@ -827,3 +827,24 @@ func TestStartRefusesMassMissingFiles(t *testing.T) {
 		mustStatus(t, h.docs.get(id), "done")
 	}
 }
+
+// Every attempt asks Telegram again, so protection set after a failed
+// attempt skips the document on the next one, at either level.
+func TestStepRechecksProtectionOnEveryAttempt(t *testing.T) {
+	for _, v := range []service.RemoteVerdict{service.VerdictNoforwardsChannel, service.VerdictNoforwardsMessage} {
+		t.Run(string(v), func(t *testing.T) {
+			h := newHarness(t, 90)
+			h.queue(1)
+			h.tg.reply(1, downloadable(&fakeFile{data: []byte("abc"), err: service.ErrHashMismatch}), verdict(v))
+			h.step(t)
+			mustStatus(t, h.docs.get(1), "queued")
+			h.clock.advance(time.Hour)
+			h.step(t)
+			r := h.docs.get(1)
+			mustStatus(t, r, "skipped")
+			if r.skipReason != service.SkipReason(v) || len(h.files.files) != 0 || len(h.tg.refs) != 2 {
+				t.Errorf("skip reason %s, %d files, %d fetches; want %s, none, 2", r.skipReason, len(h.files.files), len(h.tg.refs), v)
+			}
+		})
+	}
+}

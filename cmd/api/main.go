@@ -123,6 +123,14 @@ func runWith(parent context.Context, args []string, lookupEnv func(string) (stri
 		"download_threads", cfg.Download.Threads,
 		"download_max_attempts", cfg.Download.MaxAttempts,
 		"download_breaker_failures", cfg.Download.BreakerFailures,
+		"backfill_page_size", cfg.Backfill.PageSize,
+		"backfill_page_delay", cfg.Backfill.PageDelay,
+		"backfill_breaker_failures", cfg.Backfill.BreakerFailures,
+		"backfill_max_job_failures", cfg.Backfill.MaxJobFailures,
+		"backfill_cooldown", cfg.Backfill.Cooldown,
+		"dialogs_cache_ttl", cfg.Channels.DialogsCacheTTL,
+		"channel_resolves_per_hour", cfg.Channels.ResolvesPerHour,
+		"max_channels", cfg.Channels.MaxChannels,
 		"address", cfg.Server.Address,
 		"port", cfg.Server.Port,
 		"shutdown_timeout", cfg.Server.ShutdownTimeout,
@@ -144,7 +152,7 @@ func runWith(parent context.Context, args []string, lookupEnv func(string) (stri
 	defer stop()
 
 	// One deadline for the whole shutdown, fixed when the signal arrives
-	// (or when Run returns on its own). App.Run stops HTTP, the download
+	// (or when Run returns on its own). App.Run stops HTTP, the backfill runner, the download
 	// worker, the Telegram client and the instance lock under it; then the steps below (MySQL,
 	// telemetry) run newest first, each with only the time that remains.
 	deadline := newShutdownDeadline(cfg.Server.ShutdownTimeout, time.Now)
@@ -201,6 +209,9 @@ func runWith(parent context.Context, args []string, lookupEnv func(string) (stri
 		}).
 		WithDownloads(func(lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error) {
 			return d.newDownloads(db, cfg, log, lock, client, login)
+		}).
+		WithCatalog(func(lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
+			return d.newCatalog(db, cfg, log, lock, client, login, downloads)
 		})
 
 	if d.started != nil {

@@ -128,6 +128,22 @@ func (c *fakeClient) FetchDocument(context.Context, service.DocumentRef) (servic
 	return service.FetchResult{}, errors.New("fake: not implemented")
 }
 
+func (c *fakeClient) ListChannels(context.Context, int64) (service.DialogList, error) {
+	return service.DialogList{}, errors.New("fake: not implemented")
+}
+
+func (c *fakeClient) ResolveUsername(context.Context, int64, string) (service.TelegramChannel, error) {
+	return service.TelegramChannel{}, errors.New("fake: not implemented")
+}
+
+func (c *fakeClient) ResolveChannelID(context.Context, int64, int64) (service.TelegramChannel, error) {
+	return service.TelegramChannel{}, errors.New("fake: not implemented")
+}
+
+func (c *fakeClient) History(context.Context, service.HistoryRequest) (service.HistoryPage, error) {
+	return service.HistoryPage{}, errors.New("fake: not implemented")
+}
+
 func (c *fakeClient) AuthStatus(ctx context.Context) (service.AuthStatus, error) {
 	c.ev.add("telegram.auth_status")
 	if c.authHook != nil {
@@ -196,6 +212,36 @@ func (w *fakeWorker) Shutdown(context.Context) error {
 	return nil
 }
 
+func (w *fakeWorker) Wake() {}
+
+// fakeBackfill is a BackfillRunner that records its lifecycle.
+type fakeBackfill struct {
+	ev       *events
+	startErr error
+}
+
+func (b *fakeBackfill) Start(context.Context) error {
+	b.ev.add("backfill.start")
+	return b.startErr
+}
+
+func (b *fakeBackfill) Shutdown(context.Context) error {
+	b.ev.add("backfill.shutdown")
+	return nil
+}
+
+// installCatalog adds a catalog with the fake runner to an app.
+func (f *fakeTelegram) installCatalog(a *app.App, b *fakeBackfill, gotDownloads *app.DownloadWorker) *app.App {
+	return a.WithCatalog(func(_ app.InstanceLock, _ app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
+		f.ev.add("catalog.new")
+		if login == nil {
+			return nil, errors.New("catalog got no login service")
+		}
+		*gotDownloads = downloads
+		return &app.Catalog{Backfill: b}, nil
+	})
+}
+
 // installWorker adds the fake download worker to an app.
 func (f *fakeTelegram) installWorker(a *app.App, w *fakeWorker) *app.App {
 	return a.WithDownloads(func(lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error) {
@@ -205,5 +251,58 @@ func (f *fakeTelegram) installWorker(a *app.App, w *fakeWorker) *app.App {
 			return nil, errors.New("worker got another client")
 		}
 		return w, nil
+	})
+}
+
+// Empty catalog services: every listing is empty.
+type emptyChannels struct{}
+
+func (emptyChannels) ListDialogs(context.Context) (service.DialogList, error) {
+	return service.DialogList{}, nil
+}
+
+func (emptyChannels) Register(context.Context, string, []string) (service.RegisteredChannel, error) {
+	return service.RegisteredChannel{}, service.ErrTelegramUnavailable
+}
+func (emptyChannels) List(context.Context) ([]service.Channel, error) { return nil, nil }
+func (emptyChannels) Get(context.Context, int64) (service.Channel, error) {
+	return service.Channel{}, service.ErrChannelNotFound
+}
+
+func (emptyChannels) Update(context.Context, int64, *bool, []string) (service.Channel, error) {
+	return service.Channel{}, service.ErrChannelNotFound
+}
+func (emptyChannels) Unregister(context.Context, int64) error { return service.ErrChannelNotFound }
+
+type emptyJobs struct{}
+
+func (emptyJobs) CreateBackfill(context.Context, int64, *int64, *int64) (service.Job, error) {
+	return service.Job{}, service.ErrChannelNotFound
+}
+func (emptyJobs) Get(context.Context, int64) (service.Job, error) {
+	return service.Job{}, service.ErrJobNotFound
+}
+func (emptyJobs) List(context.Context, service.JobFilter) (service.JobList, error) {
+	return service.JobList{}, nil
+}
+
+func (emptyJobs) Cancel(context.Context, int64) (service.Job, error) {
+	return service.Job{}, service.ErrJobNotFound
+}
+
+type emptyDocuments struct{}
+
+func (emptyDocuments) List(context.Context, service.DocumentFilter) (service.DocumentList, error) {
+	return service.DocumentList{}, nil
+}
+
+func (emptyDocuments) Get(context.Context, int64) (service.DocumentInfo, error) {
+	return service.DocumentInfo{}, service.ErrDocumentNotFound
+}
+
+// installEmptyCatalog serves the catalog endpoints from empty services.
+func (f *fakeTelegram) installEmptyCatalog(a *app.App) *app.App {
+	return a.WithCatalog(func(app.InstanceLock, app.TelegramClient, *service.LoginService, app.DownloadWorker) (*app.Catalog, error) {
+		return &app.Catalog{Channels: emptyChannels{}, Jobs: emptyJobs{}, Documents: emptyDocuments{}, Backfill: &fakeBackfill{ev: &events{}}}, nil
 	})
 }

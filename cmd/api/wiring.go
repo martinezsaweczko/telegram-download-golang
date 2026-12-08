@@ -38,6 +38,9 @@ type deps struct {
 	// newDownloads builds the download worker on the storage root and the
 	// document queue.
 	newDownloads func(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error)
+	// newCatalog builds the channel, job and document services and the
+	// backfill runner.
+	newCatalog func(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error)
 	// started, when set, is called once the application serves. Tests use
 	// it to wait without polling.
 	started func()
@@ -49,6 +52,7 @@ func productionDeps() deps {
 		acquireLock:  acquireInstanceLock,
 		newTelegram:  newTelegramClient,
 		newDownloads: newDownloadWorker,
+		newCatalog:   newCatalog,
 	}
 }
 
@@ -92,6 +96,7 @@ func newTelegramClient(db *sql.DB, cfg *config.Config, log *slog.Logger, meter m
 		MeterProvider:   meter,
 		Log:             log,
 		DownloadThreads: cfg.Download.Threads,
+		AccessHashes:    fencedAccessHashes{store: mysqlrepo.NewUpdateStateStore(db), lost: lock.Lost()},
 	})
 	if err != nil {
 		return nil, err
@@ -165,6 +170,7 @@ type downloads struct {
 type downloadWorker interface {
 	Start(ctx context.Context) error
 	Shutdown(ctx context.Context) error
+	Wake()
 }
 
 var _ downloadWorker = (*worker.Worker)(nil)
@@ -181,6 +187,8 @@ func (d *downloads) Start(ctx context.Context) error {
 	return nil
 }
 
+func (d *downloads) Wake() { d.worker.Wake() }
+
 func (d *downloads) Shutdown(ctx context.Context) error {
 	err := d.worker.Shutdown(ctx)
 	if err != nil {
@@ -188,6 +196,75 @@ func (d *downloads) Shutdown(ctx context.Context) error {
 		return err
 	}
 	return d.store.Close()
+}
+
+// newCatalog builds the services behind the channel, job and document
+// endpoints and the backfill runner. The runner wakes the download worker
+// after queueing documents; a new job wakes the runner. Neither writes once
+// the instance lock is lost.
+func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
+	channels := mysqlrepo.NewChannelStore(db)
+	jobs := mysqlrepo.NewJobStore(db)
+	var waker worker.Waker
+	if downloads != nil {
+		waker = downloads
+	}
+	runner, err := worker.NewBackfill(worker.BackfillConfig{
+		Jobs:            jobs,
+		Telegram:        client,
+		AccessHashes:    mysqlrepo.NewUpdateStateStore(db),
+		Login:           login,
+		Downloads:       waker,
+		Fence:           lock.Lost(),
+		PageSize:        cfg.Backfill.PageSize,
+		PageDelay:       cfg.Backfill.PageDelay,
+		BreakerFailures: cfg.Backfill.BreakerFailures,
+		MaxJobFailures:  cfg.Backfill.MaxJobFailures,
+		Log:             log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	channelService, err := service.NewChannelService(service.ChannelServiceConfig{
+		Channels: channels, Telegram: client, Login: login,
+		DialogsCacheTTL: cfg.Channels.DialogsCacheTTL, ResolvesPerHour: cfg.Channels.ResolvesPerHour, MaxChannels: cfg.Channels.MaxChannels,
+	})
+	if err != nil {
+		return nil, err
+	}
+	jobService, err := service.NewJobService(service.JobServiceConfig{Jobs: jobs, Channels: channels, Wake: runner.Wake, Cooldown: cfg.Backfill.Cooldown})
+	if err != nil {
+		return nil, err
+	}
+	documentService, err := service.NewDocumentService(mysqlrepo.NewDocumentStore(db))
+	if err != nil {
+		return nil, err
+	}
+	return &app.Catalog{Channels: channelService, Jobs: jobService, Documents: documentService, Backfill: runner}, nil
+}
+
+// errAccessHashWriteRefused is returned for an access hash write after the
+// instance lock was lost.
+var errAccessHashWriteRefused = errors.New("refusing to store a channel access hash: the instance lock was lost")
+
+// fencedAccessHashes stores the channel access hashes the client sees, and
+// refuses writes once lost is closed.
+type fencedAccessHashes struct {
+	store service.ChannelAccessHashStore
+	lost  <-chan struct{}
+}
+
+func (f fencedAccessHashes) GetChannelAccessHash(ctx context.Context, userID, channelID int64) (int64, bool, error) {
+	return f.store.GetChannelAccessHash(ctx, userID, channelID)
+}
+
+func (f fencedAccessHashes) SetChannelAccessHash(ctx context.Context, userID, channelID, accessHash int64) error {
+	select {
+	case <-f.lost:
+		return errAccessHashWriteRefused
+	default:
+	}
+	return f.store.SetChannelAccessHash(ctx, userID, channelID, accessHash)
 }
 
 // mysqlSessionStore is the part of *mysqlrepo.SessionStore the client uses.

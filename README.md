@@ -2,7 +2,7 @@
 
 A Go service that downloads PDFs and other files from Telegram channels, signed in as the owner's regular Telegram account. REST calls start download jobs, and subscribed channels are watched for new posts.
 
-> **Status:** Telegram login, the client lifecycle, file storage, the download worker and retention work; channels, backfill jobs and the live watcher are being built, so nothing queues documents yet. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
+> **Status:** Telegram login, the client lifecycle, file storage, the download worker, retention, channel registration and backfill jobs work; the live watcher is being built, so new posts are fetched only by a backfill. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
 
 [![CI](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml)
@@ -15,10 +15,11 @@ A Go service that downloads PDFs and other files from Telegram channels, signed 
 - A MySQL lock keeps a single instance per account: a second instance refuses to start, and an instance that loses the lock, at any point, stops its Telegram client at once, stops writing the session, and exits.
 - A download worker takes queued documents one at a time, refetches each message so no stored file reference is used, skips content-protected channels and messages, and downloads with hash verification into the storage mount. Files appear atomically; failures retry with backoff.
 - Size-based retention: above a usage threshold the oldest downloads are deleted. See [Storage and retention](#storage-and-retention).
+- Channel registration with a per-channel MIME filter (PDF by default), and backfill jobs that walk a channel's history slowly, one page at a time, queueing matching documents once each. See [First download](#first-download).
 
 ## Planned
 
-- Backfill jobs per channel and live downloads of new posts, filtered by file type.
+- Live downloads of new posts in registered channels.
 
 Built on [`gotd/td`](https://github.com/gotd/td) (pure Go, no cgo) and MySQL 8.4. It runs as a **single replica**: Telegram invalidates a session that is used from two processes at once.
 
@@ -72,6 +73,22 @@ kill %1
 The login steps return `202 Accepted` at once and run in the background, so a Telegram flood wait never holds a request open; poll the status. The session survives restarts: a service with an authorized session starts as `authorized`.
 
 **Login states:** `unauthorized` → `code_requested` → `code_sent` → `signing_in` → `authorized`, or `password_required` → `checking_password` → `authorized`. A wrong code or password returns to the previous step (see `last_error` and `attempts_left`). After too many wrong attempts, when the code expires, or on a Telegram error the state is `failed` with a `failure_reason`; request a new code to start again. A new code is accepted at most once per `-telegram-login-code-interval`, within the hourly and daily caps, while the daily cap of wrong guesses is not reached, and never before a Telegram flood wait ends (`retry_after_seconds`). No code is requested while Telegram reports the account as frozen. If the session cannot be checked at startup (network, flood wait), the service still starts as `unauthorized` and keeps checking in the background. The service never creates accounts: a phone number without one ends in `failed` / `sign_up_required`.
+
+### First download
+
+Join the channel in a Telegram app first: the service only reads channels the account is already a member of, and never joins one. Then, logged in as above (or with `-auth-disabled`, without the `-H "$AUTH"`):
+
+```bash
+curl -s -H "$AUTH" localhost:8080/api/v1/telegram/dialogs        # channels the account can read, with their IDs
+curl -s -H "$AUTH" -X POST localhost:8080/api/v1/channels -d '{"channel":"@papers"}'   # or "1234567890"; PDF only by default
+curl -s -H "$AUTH" -X POST localhost:8080/api/v1/channels/1234567890/backfill          # 202 with the job; whole history
+curl -s -H "$AUTH" localhost:8080/api/v1/jobs/1                   # poll: queued -> running -> done
+curl -s -H "$AUTH" "localhost:8080/api/v1/documents?channel_id=1234567890&status=done"
+```
+
+The backfill walks the history from the newest message down, 100 messages per request with a pause of `-backfill-page-delay` between requests, and records each document that matches the channel's MIME types; the download worker then fetches them one at a time. Pass `{"from_message_id":1,"to_message_id":5000}` to walk only that range. Progress is checkpointed after every page, so a restart resumes where it stopped, and a document found twice (by two jobs, or a retried page) is queued once. A channel has at most one active job: a second request answers `409` with the active `job_id`. Documents in a channel or message that forbids forwarding are recorded as `skipped` (`noforwards_channel` / `noforwards_message`) and never downloaded; registering such a channel answers with `protected: true` and a warning. A flood wait pauses the runner and requeues the job, and the runner sends nothing while the client is honouring one; a channel the account can no longer read ends the job `failed`, as do `-backfill-max-job-failures` failures in a row. A stale channel access hash is refreshed once from the dialogs. If a later page or job finds a queued or failed document protected, it becomes `skipped`; the download worker also checks both protection flags again on every attempt.
+
+Because the API is often run without authentication, the service caps the Telegram traffic it causes on its own: dialog listings are cached (`-dialogs-cache-ttl`), channel lookups are limited per hour (`-channel-resolves-per-hour`), a channel is backfilled at most once per `-backfill-cooldown`, and at most `-max-channels` channels are enabled.
 
 ### Running without authentication
 
@@ -157,6 +174,14 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-download-threads` | `APP_DOWNLOAD_THREADS` | `2` | Parallel part requests per download (1 to 4) |
 | `-download-max-attempts` | `APP_DOWNLOAD_MAX_ATTEMPTS` | `5` | Tries per document before it is marked `failed` (1 to 100) |
 | `-download-breaker-failures` | `APP_DOWNLOAD_BREAKER_FAILURES` | `5` | Consecutive failed downloads, across documents and not counting flood waits, that pause the worker: 1 minute, doubling up to 30 |
+| `-backfill-page-size` | `APP_BACKFILL_PAGE_SIZE` | `100` | Messages per history request of a backfill (1 to 100, Telegram's maximum) |
+| `-backfill-page-delay` | `APP_BACKFILL_PAGE_DELAY` | `1s` | Pause between two history requests (100ms to 1h) |
+| `-backfill-breaker-failures` | `APP_BACKFILL_BREAKER_FAILURES` | `5` | Consecutive failed history requests, not counting flood waits, that pause the backfill runner: 1 minute, doubling up to 30 (1 to 1000) |
+| `-backfill-max-job-failures` | `APP_BACKFILL_MAX_JOB_FAILURES` | `10` | Consecutive failures of one backfill job, while connected and not counting flood waits, that end it `failed` with its error class (1 to 1000) |
+| `-backfill-cooldown` | `APP_BACKFILL_COOLDOWN` | `1h0m0s` | Minimum time from a channel's last `done` backfill (its end), or cancelled backfill (its start), to the next one; earlier requests get `429` (1m to 168h) |
+| `-dialogs-cache-ttl` | `APP_DIALOGS_CACHE_TTL` | `1m0s` | How long `GET /telegram/dialogs` reuses a listing; concurrent calls share one request (1s to 1h) |
+| `-channel-resolves-per-hour` | `APP_CHANNEL_RESOLVES_PER_HOUR` | `20` | Channel lookups (registrations, successful or not) allowed in any rolling hour; more get `429` (1 to 200) |
+| `-max-channels` | `APP_MAX_CHANNELS` | `100` | Maximum enabled channels; registering or enabling one more gets `409` (1 to 10000) |
 
 **Secrets:** flags are visible to every user of the host in the process list. In production, pass the DSN, the session key, the `api_hash` and the phone number through the `_FILE` settings (mounted secrets) or environment variables, never as flags. Secret files are limited to 4 KiB; a file readable by group or others still loads (Kubernetes mounts default to `0644`) but logs a warning naming the file. A session key that is one byte repeated (such as all zeros) is refused. Logs show only the DSN's host, port and database, and secrets print as `[REDACTED]`. Losing the session key means logging in to Telegram again.
 
@@ -198,11 +223,25 @@ On startup the service checks the root ID, returns interrupted downloads to the 
 | POST | `/api/v1/telegram/login/code` | Bearer JWT¹ | Request a login code (no body). `202` with the status; `409` while a step runs, when authorized, or when the account is frozen; `429` with `Retry-After` when too soon or over a cap |
 | POST | `/api/v1/telegram/login/code/submit` | Bearer JWT¹ | Body `{"code":"12345"}` (4 to 8 digits). `202` with the status; `400` on a malformed body; `409` when no code is pending |
 | POST | `/api/v1/telegram/login/password` | Bearer JWT¹ | Body `{"password":"..."}` (1 to 256 characters, not trimmed). `202` with the status; `409` when no password is expected |
+| GET | `/api/v1/telegram/dialogs` | Bearer JWT¹ | Channels and supergroups the account is a member of, main list and archive (at most 1000 dialogs; `truncated` when more), with `protected`. Cached for `-dialogs-cache-ttl` |
+| POST | `/api/v1/channels` | Bearer JWT¹ | Body `{"channel":"@name" or "<id>","mime_types":["application/pdf"]}`. `201`; `404` unknown username; `409` already registered, not joined or at `-max-channels`; `422` not a channel; `429` over `-channel-resolves-per-hour` |
+| GET | `/api/v1/channels` | Bearer JWT¹ | Registered channels |
+| GET | `/api/v1/channels/{id}` | Bearer JWT¹ | One registered channel; `404` when unknown |
+| PATCH | `/api/v1/channels/{id}` | Bearer JWT¹ | Body `{"enabled":false,"mime_types":[...]}`; an absent field is kept, `[]` restores PDF. Disabling cancels the channel's active job |
+| DELETE | `/api/v1/channels/{id}` | Bearer JWT¹ | Unregister: disables the channel and cancels its active job; its documents stay. `204` |
+| POST | `/api/v1/channels/{id}/backfill` | Bearer JWT¹ | Optional body `{"from_message_id":1,"to_message_id":5000}` (1 to 2147483647). `202` with the job; `409` with `job_id` when one is active, or when the channel is disabled; `429` within `-backfill-cooldown` |
+| GET | `/api/v1/jobs` | Bearer JWT¹ | Jobs, newest first. Query `channel_id`, `status`, `limit` (default 50, at most 200), `cursor` (the previous `next_cursor`) |
+| GET | `/api/v1/jobs/{id}` | Bearer JWT¹ | One job with its cursor and counters |
+| POST | `/api/v1/jobs/{id}/cancel` | Bearer JWT¹ | Cancel a queued or running job; a running one stops at the next page. `409` when it already ended |
+| GET | `/api/v1/documents` | Bearer JWT¹ | Documents, newest first. Query `channel_id`, `status`, `limit`, `cursor` as for jobs |
+| GET | `/api/v1/documents/{id}` | Bearer JWT¹ | One document with its status, skip reason, stored path and SHA-256 |
 | POST | `/api/v1/token` | none | **Development only**, exists only with `-jwt-dev-token-endpoint` |
 | GET | `/metrics` | none | Prometheus metrics (path set by `-metrics-path`) |
 | GET | `/swagger/` | none | Swagger UI (`/swagger/index.html`) |
 
 ¹ None with `-auth-disabled`: see [Running without authentication](#running-without-authentication).
+
+The Telegram-backed endpoints (`dialogs`, registering a channel) answer `503` until the account is logged in and connected, and `429` with `Retry-After` during a Telegram flood wait. Request bodies are decoded strictly: unknown fields and trailing data are `400`.
 
 ## Make targets
 
