@@ -22,6 +22,7 @@ import (
 
 	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
 	mysqlrepo "github.com/martinezsaweczko/telegram-download-golang/internal/repository/mysql"
 )
 
@@ -90,7 +91,7 @@ type telegramRecorder struct {
 	ev *eventLog
 }
 
-func (r *telegramRecorder) factory(*sql.DB, *config.Config, *slog.Logger, metric.MeterProvider, app.InstanceLock) (app.TelegramClient, error) {
+func (r *telegramRecorder) factory(*sql.DB, *config.Config, *slog.Logger, metric.MeterProvider, *observability.Metrics, app.InstanceLock) (app.TelegramClient, error) {
 	r.ev.add("telegram.new")
 	return newFakeClient(r.ev), nil
 }

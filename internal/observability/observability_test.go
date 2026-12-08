@@ -145,3 +145,25 @@ func TestSetupWithoutEndpointsIsNoop(t *testing.T) {
 		t.Error("MetricsHandler is set without a metrics path")
 	}
 }
+
+func TestSetupExposesApplicationMetrics(t *testing.T) {
+	shutdown, inst, err := SetupOTelSDK(context.Background(), &config.ObservabilityConfig{ServiceName: "test", MetricsPath: "/metrics"}, "v0")
+	if err != nil {
+		t.Fatalf("SetupOTelSDK() error = %v", err)
+	}
+	t.Cleanup(func() { _ = shutdown(context.Background()) })
+	if inst.Metrics == nil {
+		t.Fatal("Metrics is nil")
+	}
+	inst.Metrics.ObserveLock(make(chan struct{}))
+	inst.Metrics.Downloaded(context.Background(), 10, time.Second)
+
+	rec := httptest.NewRecorder()
+	inst.MetricsHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{"tgdl_instance_lock_held{", "tgdl_documents_downloaded_total{", "tgdl_downloaded_bytes_total{"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output lacks %s", want)
+		}
+	}
+}

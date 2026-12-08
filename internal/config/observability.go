@@ -10,6 +10,8 @@ const (
 	DefaultServiceName = "telegram-download-golang"
 	// DefaultMetricsPath is the path serving Prometheus metrics.
 	DefaultMetricsPath = "/metrics"
+	// DefaultMetricsPort is the port of the metrics listener.
+	DefaultMetricsPort = 9090
 )
 
 // ObservabilityConfig configures tracing and metrics.
@@ -21,6 +23,18 @@ type ObservabilityConfig struct {
 	OTLPEndpoint string
 	// MetricsPath serves Prometheus metrics; empty disables metrics.
 	MetricsPath string
+	// MetricsAddress is the bind address of the metrics listener; empty
+	// means the API's address.
+	MetricsAddress string
+	// MetricsPort is the port of the metrics listener, which serves only
+	// MetricsPath. 0 serves the metrics path on the API port instead.
+	MetricsPort int
+}
+
+// SeparateMetricsListener reports whether metrics are served on their own
+// listener rather than on the API port.
+func (c *ObservabilityConfig) SeparateMetricsListener() bool {
+	return c.MetricsPath != "" && c.MetricsPort != 0
 }
 
 func (c *ObservabilityConfig) validate() error {
@@ -33,6 +47,9 @@ func (c *ObservabilityConfig) validate() error {
 	}
 	if c.MetricsPath != "" && !strings.HasPrefix(c.MetricsPath, "/") {
 		return fmt.Errorf("metrics path must start with /")
+	}
+	if c.MetricsPort < 0 || c.MetricsPort > 65535 {
+		return fmt.Errorf("metrics port must be between 0 (the API port) and 65535")
 	}
 	return nil
 }

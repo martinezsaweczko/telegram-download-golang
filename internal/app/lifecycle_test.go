@@ -13,6 +13,8 @@ import (
 	"time"
 
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
@@ -28,21 +30,30 @@ import (
 type recordingServer struct {
 	*server.HTTPServer
 	ev *events
+	// name prefixes the events; empty means "http".
+	name string
 	// stopHook runs at the start of Stop, as during a slow drain.
 	stopHook func()
 }
 
 func (s *recordingServer) Start() error {
-	s.ev.add("http.start")
+	s.ev.add(s.prefix() + ".start")
 	return s.HTTPServer.Start()
 }
 
 func (s *recordingServer) Stop(ctx context.Context) error {
-	s.ev.add("http.stop")
+	s.ev.add(s.prefix() + ".stop")
 	if s.stopHook != nil {
 		s.stopHook()
 	}
 	return s.HTTPServer.Stop(ctx)
+}
+
+func (s *recordingServer) prefix() string {
+	if s.name == "" {
+		return "http"
+	}
+	return s.name
 }
 
 type lifecycle struct {
@@ -133,6 +144,29 @@ func TestRunStartsAndStopsInOrder(t *testing.T) {
 		"http.stop", "telegram.shutdown", "lock.release",
 	}
 	if got := l.tg.ev.get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("lifecycle = %v\nwant        %v", got, want)
+	}
+}
+
+func TestRunStartsAndStopsTheMetricsListenerBesideHTTP(t *testing.T) {
+	tg := newFakeTelegram()
+	log := slog.New(slog.DiscardHandler)
+	metricsSrv := &recordingServer{
+		HTTPServer: (&server.HTTPServerConfig{Address: "127.0.0.1", ReadHeaderTimeout: time.Second, Log: log}).New(),
+		ev:         tg.ev,
+		name:       "metrics",
+	}
+	l := runLifecycleWithWorker(t, tg, nil, nil, func(a *app.App) *app.App { return a.WithMetricsServer(metricsSrv) })
+	l.waitReady(t)
+	l.stop()
+	if err := l.wait(t); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "metrics.start", "http.start",
+		"http.stop", "metrics.stop", "telegram.shutdown", "lock.release",
+	}
+	if got := tg.ev.get(); !reflect.DeepEqual(got, want) {
 		t.Errorf("lifecycle = %v\nwant        %v", got, want)
 	}
 }
@@ -551,5 +585,96 @@ func TestRunWatchWaitsForALogin(t *testing.T) {
 	<-watch.Done()
 	if got := tg.ev.get(); eventIndex(got, "updates.run") >= 0 {
 		t.Errorf("update manager ran while logged out: %v", got)
+	}
+}
+
+func TestRunObservesTheLockAndTheLogin(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	metrics, err := observability.NewMetrics(observability.MetricsConfig{MeterProvider: mp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := runLifecycleWithWorker(t, newFakeTelegram(), nil, nil, func(a *app.App) *app.App {
+		return a.WithObservability(&observability.ObservabilityInst{Trace: tracenoop.NewTracerProvider(), MeterProvider: mp, Metrics: metrics})
+	})
+	l.waitReady(t)
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	gauges := map[string][]metricdata.DataPoint[int64]{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if g, ok := m.Data.(metricdata.Gauge[int64]); ok {
+				gauges[m.Name] = g.DataPoints
+			}
+		}
+	}
+	if p := gauges["tgdl.instance_lock.held"]; len(p) != 1 || p[0].Value != 1 {
+		t.Errorf("instance lock held = %+v, want 1", p)
+	}
+	var current int64
+	for _, p := range gauges["tgdl.telegram.login_state"] {
+		current += p.Value
+	}
+	if current != 1 {
+		t.Errorf("login states marked current = %d, want exactly 1 (%+v)", current, gauges["tgdl.telegram.login_state"])
+	}
+
+	l.stop()
+	if err := l.wait(t); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+}
+
+// blockingCounter blocks every count until its context ends, and reports
+// that it was cancelled.
+type blockingCounter struct {
+	entered   chan struct{}
+	cancelled chan struct{}
+}
+
+func (b blockingCounter) CountDocumentsByStatus(ctx context.Context) (map[string]int64, error) {
+	b.entered <- struct{}{}
+	<-ctx.Done()
+	close(b.cancelled)
+	return nil, ctx.Err()
+}
+
+// TestRunRefreshesMetricsUntilShutdown checks that Run starts the metrics
+// refresher, and that its shutdown cancels a stalled refresh and waits for
+// it before Run returns.
+func TestRunRefreshesMetricsUntilShutdown(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	metrics, err := observability.NewMetrics(observability.MetricsConfig{MeterProvider: mp, QueryTimeout: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter := blockingCounter{entered: make(chan struct{}, 1), cancelled: make(chan struct{})}
+	metrics.ObserveDocuments(counter)
+	l := runLifecycleWithWorker(t, newFakeTelegram(), nil, nil, func(a *app.App) *app.App {
+		return a.WithObservability(&observability.ObservabilityInst{Trace: tracenoop.NewTracerProvider(), MeterProvider: mp, Metrics: metrics})
+	})
+	l.waitReady(t)
+	<-counter.entered // the refresher runs and is stuck in the count
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("a scrape during a stalled refresh failed: %v", err)
+	}
+
+	l.stop()
+	if err := l.wait(t); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	select {
+	case <-counter.cancelled:
+	default:
+		t.Error("Run returned before the metrics refresher was stopped")
 	}
 }

@@ -1,0 +1,14 @@
+# Denies all ingress and egress to and from every pod in the namespace,
+# so only what networkpolicy.yaml (and the monitoring/ add-on) allow gets
+# through, including for any other pod placed here later.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  labels:
+    app.kubernetes.io/name: telegram-download-golang
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress

@@ -191,7 +191,13 @@ func runWith(parent context.Context, args []string, lookupEnv func(string) (stri
 	}).New()
 
 	application := app.NewApp(cfg).
-		WithServer(httpServer).
+		WithServer(httpServer)
+	if cfg.Observability.SeparateMetricsListener() {
+		// Metrics on their own port, so the API port need not be opened
+		// to the monitoring system, nor the metrics port to API clients.
+		application = application.WithMetricsServer(newMetricsServer(cfg, log))
+	}
+	application = application.
 		WithLog(log).
 		WithObservability(&observabilityInst).
 		WithBuildInfo(model.BuildInfo{
@@ -205,13 +211,13 @@ func runWith(parent context.Context, args []string, lookupEnv func(string) (stri
 			return d.acquireLock(ctx, db, cfg, dsn.Database, log)
 		}).
 		WithTelegram(func(lock app.InstanceLock) (app.TelegramClient, error) {
-			return d.newTelegram(db, cfg, log, observabilityInst.MeterProvider, lock)
+			return d.newTelegram(db, cfg, log, observabilityInst.MeterProvider, observabilityInst.Metrics, lock)
 		}).
 		WithDownloads(func(lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error) {
-			return d.newDownloads(db, cfg, log, lock, client, login)
+			return d.newDownloads(db, cfg, log, observabilityInst.Metrics, lock, client, login)
 		}).
 		WithCatalog(func(lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
-			return d.newCatalog(db, cfg, log, lock, client, login, downloads)
+			return d.newCatalog(db, cfg, log, observabilityInst.Metrics, lock, client, login, downloads)
 		})
 
 	if d.started != nil {
@@ -259,4 +265,22 @@ func openMySQL(ctx context.Context, cfg *config.Config, log *slog.Logger) (*sql.
 	}
 	log.Info("MySQL migrations applied", "applied", report.Applied, "schema_version", report.Version)
 	return db, nil
+}
+
+// newMetricsServer builds the listener serving only the metrics path, on
+// -metrics-address (default: -address) and -metrics-port.
+func newMetricsServer(cfg *config.Config, log *slog.Logger) *server.HTTPServer {
+	address := cfg.Observability.MetricsAddress
+	if address == "" {
+		address = cfg.Server.Address
+	}
+	return (&server.HTTPServerConfig{
+		Address:           address,
+		Port:              cfg.Observability.MetricsPort,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
+		ReadTimeout:       cfg.Server.ReadTimeout,
+		WriteTimeout:      cfg.Server.WriteTimeout,
+		IdleTimeout:       cfg.Server.IdleTimeout,
+		Log:               log.With("listener", "metrics"),
+	}).New()
 }

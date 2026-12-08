@@ -10,7 +10,11 @@ import (
 	"testing"
 	"time"
 
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/repository/filestore"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
 
@@ -119,17 +123,42 @@ func TestNewDownloadWorkerRefusesAnUninitializedRoot(t *testing.T) {
 	}
 	log := slog.New(slog.DiscardHandler)
 
-	if _, err := newDownloadWorker(db, cfg, log, lock, client, login); !errors.Is(err, filestore.ErrNotInitialized) {
+	// Without metrics nothing is recorded.
+	if _, err := newDownloadWorker(db, cfg, log, nil, lock, client, login); !errors.Is(err, filestore.ErrNotInitialized) {
 		t.Fatalf("newDownloadWorker() without marker error = %v, want ErrNotInitialized", err)
 	}
 
 	cfg.Storage.InitRoot = true
-	w, err := newDownloadWorker(db, cfg, log, lock, client, login)
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	metrics, err := observability.NewMetrics(observability.MetricsConfig{MeterProvider: mp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := newDownloadWorker(db, cfg, log, metrics, lock, client, login)
 	if err != nil {
 		t.Fatalf("newDownloadWorker(init) error = %v", err)
 	}
+	// The storage usage of the root is observed once refreshed.
+	metrics.Refresh(t.Context())
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
 	if err := w.Shutdown(t.Context()); err != nil {
 		t.Errorf("Shutdown() of a worker never started error = %v", err)
+	}
+	found := false
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if g, ok := m.Data.(metricdata.Gauge[int64]); ok && m.Name == "tgdl.storage.capacity" && len(g.DataPoints) == 1 && g.DataPoints[0].Value > 0 {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Error("the storage capacity of the root is not observed")
 	}
 }
 

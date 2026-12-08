@@ -46,3 +46,9 @@ keys
 session/
 downloads/
 data/
+
+# Filled-in Kubernetes secrets: only the example is committed
+deploy/kubernetes/**/*secret*.yaml
+deploy/kubernetes/**/*secret*.yml
+!deploy/kubernetes/secret.example.yaml
+deploy/kubernetes/secrets/

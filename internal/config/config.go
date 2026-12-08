@@ -108,6 +108,8 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.StringVar(&cfg.Observability.ServiceName, "service-name", DefaultServiceName, "service.name reported in traces and metrics")
 	fs.StringVar(&cfg.Observability.OTLPEndpoint, "otel-endpoint", "", "OTLP gRPC trace endpoint as host:port (empty disables tracing export)")
 	fs.StringVar(&cfg.Observability.MetricsPath, "metrics-path", DefaultMetricsPath, "Prometheus metrics path (empty disables metrics)")
+	fs.StringVar(&cfg.Observability.MetricsAddress, "metrics-address", "", "Bind address of the metrics listener (empty uses -address)")
+	fs.IntVar(&cfg.Observability.MetricsPort, "metrics-port", DefaultMetricsPort, "Port of the metrics listener, which serves only the metrics path (0 serves metrics on the API port)")
 
 	// Authentication
 	fs.BoolVar(&cfg.Auth.Disabled, "auth-disabled", false, "Serve every API route without authentication and load no JWT keys (internal networks only)")
@@ -252,6 +254,9 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 	}
 	if err := cfg.Observability.validate(); err != nil {
 		errs = append(errs, err)
+	}
+	if cfg.Observability.SeparateMetricsListener() && cfg.Observability.MetricsPort == cfg.Server.Port {
+		errs = append(errs, fmt.Errorf("metrics port %d must differ from the API port (set it to 0 to serve metrics on the API port)", cfg.Server.Port))
 	}
 	if err := cfg.Auth.validate(&cfg.JWT); err != nil {
 		errs = append(errs, err)

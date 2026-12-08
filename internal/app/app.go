@@ -160,8 +160,10 @@ type Handlers struct {
 // App wires configuration, logging, observability and HTTP handlers onto a
 // Server and runs it until shutdown.
 type App struct {
-	config        *config.Config
-	server        Server
+	config *config.Config
+	server Server
+	// metricsServer, when set, serves the metrics path instead of server.
+	metricsServer Server
 	log           *slog.Logger
 	observability *observability.ObservabilityInst
 	handlers      *Handlers
@@ -194,7 +196,15 @@ func (app *App) WithServer(server Server) *App {
 	return app
 }
 
-// WithLog sets the logger and returns the app instance for chaining
+// WithMetricsServer serves the metrics path on its own listener, which
+// serves nothing else, instead of on the API server. It starts right
+// before the API server and stops right after it.
+func (app *App) WithMetricsServer(server Server) *App {
+	app.metricsServer = server
+	return app
+}
+
+// WithLog sets the logger and returns the app instance for chaining.
 func (app *App) WithLog(log *slog.Logger) *App {
 	app.log = log
 	return app
@@ -308,6 +318,8 @@ func (app *App) Run(ctx context.Context) error {
 		return fmt.Errorf("acquiring the instance lock: %w", err)
 	}
 	app.log.InfoContext(ctx, "Instance lock acquired")
+	metrics := app.metrics()
+	metrics.ObserveLock(lock.Lost())
 
 	runCtx, cancelRun := context.WithCancelCause(ctx)
 	defer cancelRun(nil)
@@ -348,10 +360,12 @@ func (app *App) Run(ctx context.Context) error {
 		AuthCheckInterval:   app.config.Telegram.AuthCheckInterval,
 		Now:                 app.now,
 		Log:                 app.log,
+		Metrics:             loginMetrics(metrics),
 	})
 	if err != nil {
 		return st.stop(ctx, err)
 	}
+	metrics.ObserveLogin(app.login)
 	if err := app.login.Start(runCtx); err != nil {
 		return st.stop(ctx, err)
 	}
@@ -408,8 +422,21 @@ func (app *App) Run(ctx context.Context) error {
 		return st.stop(ctx, err)
 	}
 
+	// The refresher reads the MySQL and storage gauges in the background
+	// from now until shutdown; scrapes only read its last values.
+	metrics.Start(runCtx, app.log)
+	st.metrics = metrics
+
 	if guard.isLost() {
 		return st.stop(ctx, nil)
+	}
+	var metricsErrs <-chan error
+	if app.metricsServer != nil {
+		if err := app.metricsServer.Start(); err != nil {
+			return st.stop(ctx, fmt.Errorf("failed to start the metrics server: %w", err))
+		}
+		st.metricsStarted = true
+		metricsErrs = app.metricsServer.Errors()
 	}
 	if err := app.server.Start(); err != nil {
 		return st.stop(ctx, fmt.Errorf("failed to start server: %w", err))
@@ -419,6 +446,8 @@ func (app *App) Run(ctx context.Context) error {
 
 	var cause error
 	select {
+	case err := <-metricsErrs:
+		cause = fmt.Errorf("metrics server error: %w", err)
 	case <-runCtx.Done():
 		if !guard.isLost() {
 			app.log.Info("Shutdown requested", "cause", context.Cause(ctx))
@@ -431,6 +460,23 @@ func (app *App) Run(ctx context.Context) error {
 		}
 	}
 	return st.stop(ctx, cause)
+}
+
+// metrics returns the application metrics, or nil, which records nothing.
+func (app *App) metrics() *observability.Metrics {
+	if app.observability == nil {
+		return nil
+	}
+	return app.observability.Metrics
+}
+
+// loginMetrics returns m as the login service's recorder, or nil (no
+// recorder) for a nil m.
+func loginMetrics(m *observability.Metrics) service.LoginMetrics {
+	if m == nil {
+		return nil
+	}
+	return m
 }
 
 // lockGuard stops the Telegram client as soon as the instance lock is lost.
@@ -517,15 +563,18 @@ func (app *App) validate() error {
 // stopper tears down what Run started, in reverse order, under one
 // deadline. Each step only gets the time left by the previous ones.
 type stopper struct {
-	app         *App
-	lock        InstanceLock
-	guard       *lockGuard
-	client      TelegramClient
-	login       *service.LoginService
-	worker      DownloadWorker
-	backfill    BackfillRunner
-	watch       WatchRunner
-	httpStarted bool
+	app      *App
+	lock     InstanceLock
+	guard    *lockGuard
+	client   TelegramClient
+	login    *service.LoginService
+	worker   DownloadWorker
+	backfill BackfillRunner
+	watch    WatchRunner
+	// metrics is the refresher of the application metrics, once started.
+	metrics        *observability.Metrics
+	httpStarted    bool
+	metricsStarted bool
 }
 
 // stop runs the shutdown and returns cause joined with the step errors.
@@ -560,6 +609,20 @@ func (s *stopper) stop(ctx context.Context, cause error) error {
 			errs = append(errs, fmt.Errorf("stopping the HTTP server: %w", err))
 		} else {
 			app.log.Info("Server shut down gracefully")
+		}
+	}
+	if s.metricsStarted {
+		// Scrapes stay possible until the API stops; then the listener
+		// goes, then the refresher, before the sources it reads stop.
+		if err := app.metricsServer.Stop(sctx); err != nil {
+			app.log.Error("Error stopping the metrics server", "error", err)
+			errs = append(errs, fmt.Errorf("stopping the metrics server: %w", err))
+		}
+	}
+	if s.metrics != nil {
+		if err := s.metrics.Shutdown(sctx); err != nil {
+			app.log.Error("Error stopping the metrics refresher", "error", err)
+			errs = append(errs, err)
 		}
 	}
 	if s.watch != nil {

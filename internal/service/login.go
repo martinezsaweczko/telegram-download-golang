@@ -191,6 +191,8 @@ type LoginServiceConfig struct {
 	// Log receives state transitions; nil discards them. Records never
 	// contain secrets.
 	Log *slog.Logger
+	// Metrics counts lost authorizations; nil records nothing.
+	Metrics LoginMetrics
 }
 
 // LoginService runs the Telegram login as an explicit state machine:
@@ -242,6 +244,7 @@ type LoginService struct {
 	now               func() time.Time
 	after             func(time.Duration) <-chan time.Time
 	log               *slog.Logger
+	metrics           LoginMetrics
 
 	mu      sync.Mutex
 	started bool
@@ -305,6 +308,9 @@ func NewLoginService(cfg LoginServiceConfig) (*LoginService, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = NopMetrics{}
+	}
 	return &LoginService{
 		tg:                cfg.Telegram,
 		conn:              cfg.Connection,
@@ -319,6 +325,7 @@ func NewLoginService(cfg LoginServiceConfig) (*LoginService, error) {
 		now:               cfg.Now,
 		after:             cfg.After,
 		log:               cfg.Log,
+		metrics:           cfg.Metrics,
 		state:             StateUnauthorized,
 		changed:           make(chan struct{}),
 	}, nil
@@ -704,6 +711,9 @@ func (s *LoginService) failLocked(ctx context.Context, now time.Time, action str
 
 // endLocked moves to StateFailed and forgets the attempt.
 func (s *LoginService) endLocked(ctx context.Context, reason FailureReason) {
+	if reason == ReasonAuthLost {
+		s.metrics.AuthLost(ctx)
+	}
 	s.clearAttemptLocked()
 	s.reason = reason
 	s.setStateLocked(ctx, StateFailed)

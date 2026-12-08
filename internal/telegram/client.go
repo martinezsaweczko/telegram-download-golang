@@ -74,6 +74,9 @@ type Config struct {
 	// Updates, when set, subscribes to the account's updates for
 	// WatchUpdates; nil runs without updates.
 	Updates *UpdatesConfig
+	// Metrics counts the flood waits the client honours; nil records
+	// nothing.
+	Metrics service.TelegramMetrics
 
 	// options lets tests point the client at an in-process server.
 	options func(*td.Options)
@@ -133,11 +136,16 @@ func New(cfg Config) (*Client, error) {
 	if cfg.AppVersion == "" {
 		cfg.AppVersion = "dev"
 	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = service.NopMetrics{}
+	}
+	metrics := cfg.Metrics
 	log := cfg.Log
 	state := newConnState(cfg.Now)
 
 	waiter := floodwait.NewWaiter().WithCallback(func(ctx context.Context, w floodwait.FloodWait) {
 		state.onFloodWait(w.Duration)
+		metrics.FloodWait(ctx, w.Duration)
 		log.WarnContext(ctx, "Telegram flood wait", "method", w.Name, "wait", w.Duration, "per_method", w.PerType)
 	})
 

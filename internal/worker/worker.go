@@ -134,6 +134,8 @@ type Config struct {
 	// Log receives progress and error classes: IDs, counts and sizes,
 	// never file names or error text.
 	Log *slog.Logger
+	// Metrics receives the outcomes; nil records nothing.
+	Metrics service.DownloadMetrics
 }
 
 // Worker processes the download queue one document at a time.
@@ -159,6 +161,7 @@ type Worker struct {
 	after       func(time.Duration) <-chan time.Time
 	rand        func(int64) int64
 	log         *slog.Logger
+	metrics     service.DownloadMetrics
 
 	wake chan struct{}
 
@@ -211,13 +214,16 @@ func New(cfg Config) (*Worker, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = service.NopMetrics{}
+	}
 	return &Worker{
 		docs: cfg.Documents, files: cfg.Files, tg: cfg.Telegram, hashes: cfg.AccessHashes,
 		login: cfg.Login, retention: cfg.Retention, maxTries: cfg.MaxAttempts, fence: cfg.Fence,
 		idlePoll: cfg.IdlePoll, pause: cfg.StoragePause, base: cfg.BackoffBase, maxDelay: cfg.BackoffMax,
 		staleAfter: cfg.StaleAfter, sweepEvery: cfg.SweepInterval,
 		breakerN: cfg.BreakerFailures, breakerBase: cfg.BreakerBase, breakerMax: cfg.BreakerMax,
-		now: cfg.Now, after: cfg.After, rand: cfg.Rand, log: cfg.Log,
+		now: cfg.Now, after: cfg.After, rand: cfg.Rand, log: cfg.Log, metrics: cfg.Metrics,
 		wake: make(chan struct{}, 1),
 		done: make(chan struct{}),
 	}, nil
@@ -423,9 +429,11 @@ func (w *Worker) step(ctx context.Context, userID int64) (bool, error) {
 		bctx, cancel := w.bookkeeping(ctx)
 		defer cancel()
 		log.WarnContext(bctx, "Download failed; no attempts left", "error_class", "interrupted")
-		w.terminal(bctx, doc, log, func(ctx context.Context) error {
+		if w.terminal(bctx, doc, log, func(ctx context.Context) error {
 			return w.docs.MarkFailed(ctx, doc.ID, service.FailMaxAttempts, "interrupted")
-		})
+		}) {
+			w.metrics.DownloadFailed(bctx, service.FailMaxAttempts)
+		}
 		return true, nil
 	}
 	err = w.process(ctx, userID, doc, log)
@@ -507,7 +515,9 @@ func (w *Worker) process(ctx context.Context, userID int64, doc service.Document
 		}
 		return fmt.Errorf("%w: %w", errNotRecorded, service.WithClass(service.ClassDB, err))
 	}
-	log.InfoContext(ctx, "Document downloaded", "bytes", stored.Size, "duration", w.now().Sub(start))
+	took := w.now().Sub(start)
+	log.InfoContext(ctx, "Document downloaded", "bytes", stored.Size, "duration", took)
+	w.metrics.Downloaded(dctx, stored.Size, took)
 	w.succeeded()
 	w.evictAfter(ctx, doc.ID, size, prepared, log)
 	return nil
@@ -538,9 +548,11 @@ func (w *Worker) record(ctx context.Context, doc service.Document, err error, lo
 		w.requeue(bctx, doc, service.RequeueParams{NextAttemptAt: now, LastError: "interrupted", RefundAttempt: true}, log)
 	case errors.As(err, &verdict):
 		log.InfoContext(bctx, "Document skipped", "reason", verdict.Verdict)
-		w.terminal(bctx, doc, log, func(ctx context.Context) error {
+		if w.terminal(bctx, doc, log, func(ctx context.Context) error {
 			return w.docs.MarkSkipped(ctx, doc.ID, verdict.Verdict.SkipReason())
-		})
+		}) {
+			w.metrics.DownloadSkipped(bctx, verdict.Verdict.SkipReason())
+		}
 	case errors.Is(err, service.ErrTooLarge):
 		log.WarnContext(bctx, "Document too large for the storage; not retried", "error_class", class)
 		w.fail(bctx, doc, service.FailTooLarge, "", log)
@@ -556,6 +568,7 @@ func (w *Worker) record(ctx context.Context, doc service.Document, err error, lo
 		log.WarnContext(bctx, "Storage full and nothing left to evict; pausing downloads",
 			"used_percent", noSpace.Usage.UsedPercent(), "used_bytes", noSpace.Usage.UsedBytes,
 			"available_bytes", noSpace.Usage.AvailableBytes, "needed_bytes", noSpace.Need, "pause", w.pause)
+		w.metrics.StoragePaused(bctx)
 		w.requeue(bctx, doc, service.RequeueParams{NextAttemptAt: until, LastError: class, RefundAttempt: true}, log)
 	case errors.As(err, &flood):
 		wait := flood.Wait
@@ -593,36 +606,46 @@ func (w *Worker) retry(ctx context.Context, doc service.Document, class string, 
 	}
 	delay := w.backoff(doc.Attempts)
 	log.WarnContext(ctx, "Download failed; will retry", "error_class", class, "retry_in", delay)
-	w.requeue(ctx, doc, service.RequeueParams{NextAttemptAt: now.Add(delay), LastError: class}, log)
+	if w.requeue(ctx, doc, service.RequeueParams{NextAttemptAt: now.Add(delay), LastError: class}, log) {
+		w.metrics.DownloadRetried(ctx, class)
+	}
 }
 
 func (w *Worker) fail(ctx context.Context, doc service.Document, reason service.FailReason, class string, log *slog.Logger) {
-	w.terminal(ctx, doc, log, func(ctx context.Context) error {
+	if w.terminal(ctx, doc, log, func(ctx context.Context) error {
 		return w.docs.MarkFailed(ctx, doc.ID, reason, class)
-	})
+	}) {
+		w.metrics.DownloadFailed(ctx, reason)
+	}
 }
 
 // terminal records a skipped or failed outcome after removing the final
 // file, which an earlier attempt may have renamed into place: protected
 // or abandoned content never stays on disk. When the file cannot be
 // removed, the document is requeued after the storage pause instead, so
-// the removal is retried.
-func (w *Worker) terminal(ctx context.Context, doc service.Document, log *slog.Logger, mark func(context.Context) error) {
+// the removal is retried. It reports whether the outcome was recorded.
+func (w *Worker) terminal(ctx context.Context, doc service.Document, log *slog.Logger, mark func(context.Context) error) bool {
 	if err := w.files.DeleteFinal(ctx, fileSpec(doc, doc.SizeBytes)); err != nil {
 		log.ErrorContext(ctx, "Removing the file of an abandoned document failed; requeued",
 			"error_class", service.ErrorClass(service.WithClass(service.ClassStorageIO, err)))
 		w.requeue(ctx, doc, service.RequeueParams{NextAttemptAt: w.now().Add(w.pause), LastError: service.ClassStorageIO, RefundAttempt: true}, log)
-		return
+		return false
 	}
 	if err := w.write(ctx, mark); err != nil {
 		w.writeFailed(ctx, err, log)
+		return false
 	}
+	return true
 }
 
-func (w *Worker) requeue(ctx context.Context, doc service.Document, p service.RequeueParams, log *slog.Logger) {
+// requeue returns the document to the queue and reports whether that was
+// recorded.
+func (w *Worker) requeue(ctx context.Context, doc service.Document, p service.RequeueParams, log *slog.Logger) bool {
 	if err := w.write(ctx, func(ctx context.Context) error { return w.docs.Requeue(ctx, doc.ID, p) }); err != nil {
 		w.writeFailed(ctx, err, log)
+		return false
 	}
+	return true
 }
 
 // writeFailed logs an outcome that could not be recorded. The row stays
@@ -676,6 +699,7 @@ func (w *Worker) countFailure(ctx context.Context, now time.Time, log *slog.Logg
 	w.trips++
 	w.failures = 0
 	w.pauseUntil(now.Add(d))
+	w.metrics.BreakerTripped(ctx, service.BreakerDownload)
 	log.WarnContext(ctx, "Too many consecutive download failures; pausing downloads",
 		"consecutive_failures", w.breakerN, "pause", d, "trips", w.trips)
 }

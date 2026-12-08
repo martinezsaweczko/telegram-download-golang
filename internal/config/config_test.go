@@ -111,6 +111,8 @@ func TestLoadDefaults(t *testing.T) {
 		{"service name", cfg.Observability.ServiceName, "telegram-download-golang"},
 		{"otlp endpoint", cfg.Observability.OTLPEndpoint, ""},
 		{"metrics path", cfg.Observability.MetricsPath, "/metrics"},
+		{"metrics address", cfg.Observability.MetricsAddress, ""},
+		{"metrics port", cfg.Observability.MetricsPort, 9090},
 		{"jwt issuer", cfg.JWT.Issuer, config.DefaultJWTIssuer},
 		{"jwt ttl", cfg.JWT.TokenTTL, config.DefaultJWTTokenTTL},
 		{"jwt dev endpoint", cfg.JWT.DevTokenEndpoint, false},
@@ -129,7 +131,9 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadFromEnvironment(t *testing.T) {
 	env := withEnv(requiredEnv(t), map[string]string{
 		"APP_ADDRESS":                "127.0.0.1",
-		"APP_PORT":                   "9090",
+		"APP_PORT":                   "9091",
+		"APP_METRICS_ADDRESS":        "127.0.0.2",
+		"APP_METRICS_PORT":           "9100",
 		"APP_SHUTDOWN_TIMEOUT":       "10s",
 		"APP_MAX_BODY_BYTES":         "2048",
 		"APP_CORS_ALLOWED_ORIGINS":   "https://a.example, https://b.example",
@@ -146,8 +150,11 @@ func TestLoadFromEnvironment(t *testing.T) {
 		t.Fatalf("Load() error = %v", err)
 	}
 
-	if cfg.Server.Address != "127.0.0.1" || cfg.Server.Port != 9090 {
-		t.Errorf("listen = %s:%d, want 127.0.0.1:9090", cfg.Server.Address, cfg.Server.Port)
+	if cfg.Server.Address != "127.0.0.1" || cfg.Server.Port != 9091 {
+		t.Errorf("listen = %s:%d, want 127.0.0.1:9091", cfg.Server.Address, cfg.Server.Port)
+	}
+	if cfg.Observability.MetricsAddress != "127.0.0.2" || cfg.Observability.MetricsPort != 9100 {
+		t.Errorf("metrics listen = %s:%d, want 127.0.0.2:9100", cfg.Observability.MetricsAddress, cfg.Observability.MetricsPort)
 	}
 	if cfg.Server.ShutdownTimeout != 10*time.Second {
 		t.Errorf("shutdown timeout = %v, want 10s", cfg.Server.ShutdownTimeout)
@@ -194,6 +201,23 @@ func TestLoadHonoursSetButEmptyEnvironment(t *testing.T) {
 	})
 }
 
+func TestLoadMetricsOnTheAPIPort(t *testing.T) {
+	cfg, err := config.Load([]string{"-metrics-port", "0"}, getenvFrom(requiredEnv(t)))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Observability.MetricsPort != 0 || cfg.Observability.SeparateMetricsListener() {
+		t.Errorf("metrics port 0: port %d, separate %v; want the API port", cfg.Observability.MetricsPort, cfg.Observability.SeparateMetricsListener())
+	}
+	cfg, err = config.Load(nil, getenvFrom(withEnv(requiredEnv(t), map[string]string{"APP_METRICS_PATH": ""})))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Observability.SeparateMetricsListener() {
+		t.Error("a metrics listener is requested with metrics disabled")
+	}
+}
+
 func TestLoadFlagOverridesEnvironment(t *testing.T) {
 	env := withEnv(requiredEnv(t), map[string]string{"APP_PORT": "9090", "APP_LOG_LEVEL": "debug"})
 
@@ -227,6 +251,9 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{name: "non-positive body limit", args: []string{"-max-body-bytes", "0"}, wantErr: "max body bytes"},
 		{name: "invalid cors origin", args: []string{"-cors-allowed-origins", "ftp://x.example"}, wantErr: "CORS origin"},
 		{name: "relative metrics path", args: []string{"-metrics-path", "metrics"}, wantErr: "metrics path"},
+		{name: "metrics port out of range", args: []string{"-metrics-port", "70000"}, wantErr: "metrics port"},
+		{name: "negative metrics port", env: map[string]string{"APP_METRICS_PORT": "-1"}, wantErr: "metrics port"},
+		{name: "metrics port equals the API port", args: []string{"-port", "9090", "-metrics-port", "9090"}, wantErr: "metrics port"},
 		{name: "otlp endpoint with scheme", args: []string{"-otel-endpoint", "http://collector:4317"}, wantErr: "OTLP endpoint"},
 		{name: "empty service name", args: []string{"-service-name", ""}, wantErr: "service name"},
 		{name: "missing key file", args: []string{"-jwt-public-key-path", "/does/not/exist.pem"}, wantErr: "public key"},

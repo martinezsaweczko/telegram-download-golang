@@ -15,12 +15,19 @@
 # HTTP client. Orchestrators should probe GET /livez (liveness) and
 # GET /readyz (readiness) instead.
 
-# Keep in line with the go directive in go.mod and .go-version. Pinned to the
-# exact patch: the golang image sets GOTOOLCHAIN=local, so a cached floating
-# 1.27 tag older than the go directive would fail the build.
-ARG GO_VERSION=1.27.4
-
-FROM golang:${GO_VERSION}-alpine AS builder
+# Base images are pinned by the digest of their multi-arch index, so a moved
+# tag never changes the build; the tag stays for readers and for Dependabot
+# (.github/dependabot.yml, docker ecosystem), which updates tag and digest
+# together. Refresh by hand with:
+#   podman manifest inspect docker://<image>:<tag>   (or the registry's
+#   Docker-Content-Digest header) and replace both.
+#
+# The Go tag matches the go directive in go.mod and .go-version, to the
+# exact patch: the golang image sets GOTOOLCHAIN=local, so an older
+# toolchain would fail the build. It is a literal, not a build argument,
+# so Dependabot can parse and update it.
+# golang:1.27.4-alpine, index digest as of 2026-12-08.
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -39,7 +46,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -ldflags "-s -w -X main.version=${VERSION} -X main.buildTime=${BUILD_TIME} -X main.appName=${APP_NAME}" \
       -o /out/api ./cmd/api
 
-FROM gcr.io/distroless/static-debian12:nonroot
+# gcr.io/distroless/static-debian12:nonroot, index digest as of 2026-12-08.
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 WORKDIR /app
 COPY --from=builder /out/api /app/api
@@ -47,6 +55,7 @@ COPY --from=builder /out/api /app/api
 USER nonroot:nonroot
 # Listen on all interfaces inside the container (APP_PORT defaults to 8080).
 ENV APP_ADDRESS=0.0.0.0
-EXPOSE 8080
+# 8080: the API; 9090: the metrics listener (APP_METRICS_PORT).
+EXPOSE 8080 9090
 
 ENTRYPOINT ["/app/api"]

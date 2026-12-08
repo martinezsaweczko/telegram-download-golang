@@ -1,0 +1,27 @@
+# Base manifests for telegram-download-golang. Build offline with
+#   kubectl kustomize deploy/kubernetes
+# and apply only after replacing every REPLACE_ME placeholder:
+#   grep -rn REPLACE_ME deploy/kubernetes
+#
+# The Secret is not part of the base: create it from files first (see
+# secret.example.yaml). The optional ServiceMonitor is a separate add-on
+# in monitoring/, applied after this base.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: telegram-download
+
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy-default-deny.yaml
+  - networkpolicy.yaml
+
+images:
+  - name: ghcr.io/martinezsaweczko/telegram-download-golang
+    # Deploy by digest, never by a mutable tag: the digest of a released
+    # image, from the registry or `podman image inspect --format '{{.Digest}}'`.
+    digest: sha256:REPLACE_ME

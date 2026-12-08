@@ -1,0 +1,23 @@
+# Cluster-internal only: no NodePort, LoadBalancer or Ingress. Reach the
+# API from a client pod (allowed by the NetworkPolicy) or with
+#   kubectl -n telegram-download port-forward svc/telegram-download-golang 8080:8080
+# The metrics port serves only /metrics, for Prometheus.
+apiVersion: v1
+kind: Service
+metadata:
+  name: telegram-download-golang
+  labels:
+    app.kubernetes.io/name: telegram-download-golang
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: telegram-download-golang
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP

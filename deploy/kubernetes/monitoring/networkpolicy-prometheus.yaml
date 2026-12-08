@@ -1,0 +1,27 @@
+# Allows Prometheus to scrape the pod's metrics port, and only that port:
+# the API port stays closed to it. NetworkPolicies are additive: this adds
+# to the base policy's ingress rules. The selectors assume Prometheus
+# runs in the "monitoring" namespace with the Operator's default labels.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: telegram-download-golang-prometheus
+  labels:
+    app.kubernetes.io/name: telegram-download-golang
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: telegram-download-golang
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: metrics
+          protocol: TCP

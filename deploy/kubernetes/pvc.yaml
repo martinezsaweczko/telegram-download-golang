@@ -1,0 +1,28 @@
+# The download storage: a CephFS volume mounted at /data/downloads.
+#
+# ReadWriteMany is what CephFS offers, but only this one pod may ever write
+# to it: the service keeps a single instance per account (see the
+# Deployment), and its storage marker and reconcile assume one writer.
+#
+# Before the first start the volume's root directory must be owned by (or
+# group-writable for) UID/GID 65532: CephFS volumes often ignore the pod's
+# fsGroup, so do not rely on it. The service checks at startup that it can
+# create and remove a file in .tmp/ and refuses to start otherwise.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: telegram-download-golang-downloads
+  labels:
+    app.kubernetes.io/name: telegram-download-golang
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: REPLACE_ME_CEPHFS_STORAGECLASS
+  resources:
+    requests:
+      # Size it for the downloads you keep. Retention deletes the oldest
+      # files above APP_STORAGE_EVICT_THRESHOLD_PERCENT (90 % by default) of
+      # what statfs reports; on CephFS that is the subvolume quota. If the
+      # volume shares a larger file system without a quota, set
+      # APP_STORAGE_CAPACITY_BYTES in the Deployment instead.
+      storage: 100Gi

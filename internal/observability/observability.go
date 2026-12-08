@@ -41,6 +41,9 @@ type ObservabilityInst struct {
 	// MetricsHandler serves the Prometheus exposition of MeterProvider, or
 	// is nil when metrics are disabled.
 	MetricsHandler http.Handler
+	// Metrics records the application metrics on MeterProvider. It may be
+	// nil, which records nothing.
+	Metrics *Metrics
 }
 
 // SetupOTelSDK bootstraps the OpenTelemetry pipeline and registers the
@@ -95,6 +98,12 @@ func SetupOTelSDK(ctx context.Context, cfg *config.ObservabilityConfig, serviceV
 		inst.MeterProvider = metricnoop.NewMeterProvider()
 	}
 	otel.SetMeterProvider(inst.MeterProvider)
+
+	metrics, err := NewMetrics(MetricsConfig{MeterProvider: inst.MeterProvider})
+	if err != nil {
+		return shutdown, inst, errors.Join(err, shutdown(ctx))
+	}
+	inst.Metrics = metrics
 
 	return shutdown, inst, nil
 }

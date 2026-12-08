@@ -240,6 +240,57 @@ func TestRunServesMetricsOnlyWithHandler(t *testing.T) {
 	}
 }
 
+// TestRunServesMetricsOnItsOwnListener checks that with a metrics server
+// the metrics path is served there only, and that the metrics listener
+// serves nothing else.
+func TestRunServesMetricsOnItsOwnListener(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Observability.MetricsPath = "/metrics"
+	log := slog.New(slog.DiscardHandler)
+	srv := (&server.HTTPServerConfig{Address: "127.0.0.1", ReadHeaderTimeout: time.Second, Log: log}).New()
+	metricsSrv := (&server.HTTPServerConfig{Address: "127.0.0.1", ReadHeaderTimeout: time.Second, Log: log}).New()
+	a := newFakeTelegram().install(app.NewApp(cfg).WithServer(srv).WithMetricsServer(metricsSrv).WithLog(log).
+		WithObservability(&observability.ObservabilityInst{
+			Trace:         tracenoop.NewTracerProvider(),
+			MeterProvider: metricnoop.NewMeterProvider(),
+			MetricsHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusTeapot)
+			}),
+		}).WithBasePath("/api/v1"))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run() error = %v", err)
+		}
+	})
+	waitStarted(t, a, done)
+	api := "http://" + srv.Addr().String()
+	metrics := "http://" + metricsSrv.Addr().String()
+
+	tests := []struct {
+		name, url  string
+		wantStatus int
+	}{
+		{"metrics on the metrics listener", metrics + "/metrics", http.StatusTeapot},
+		{"no metrics on the API listener", api + "/metrics", http.StatusNotFound},
+		{"API still on the API listener", api + "/livez", http.StatusOK},
+		{"no probe on the metrics listener", metrics + "/livez", http.StatusNotFound},
+		{"no API route on the metrics listener", metrics + "/api/v1/version", http.StatusNotFound},
+		{"no Telegram route on the metrics listener", metrics + "/api/v1/telegram/status", http.StatusNotFound},
+		{"no swagger on the metrics listener", metrics + "/swagger/index.html", http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if status, _ := get(t, tt.url); status != tt.wantStatus {
+				t.Errorf("GET %s = %d, want %d", tt.url, status, tt.wantStatus)
+			}
+		})
+	}
+}
+
 func TestRunRequiresDependencies(t *testing.T) {
 	if err := app.NewApp(testConfig(t)).Run(context.Background()); err == nil {
 		t.Fatal("Run() without server = nil error, want error")

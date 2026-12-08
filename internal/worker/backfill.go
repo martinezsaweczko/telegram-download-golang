@@ -81,6 +81,9 @@ type BackfillConfig struct {
 	// Log receives progress and error classes: IDs and counts, never
 	// titles, file names or error text.
 	Log *slog.Logger
+	// Metrics receives pages, finished jobs and breaker trips; nil records
+	// nothing.
+	Metrics service.BackfillMetrics
 }
 
 // Backfill runs backfill jobs one at a time: it walks a channel's history
@@ -107,6 +110,7 @@ type Backfill struct {
 	now            func() time.Time
 	after          func(time.Duration) <-chan time.Time
 	log            *slog.Logger
+	metrics        service.BackfillMetrics
 
 	wake chan struct{}
 
@@ -158,12 +162,15 @@ func NewBackfill(cfg BackfillConfig) (*Backfill, error) {
 	if cfg.JobFinished == nil {
 		cfg.JobFinished = func(context.Context, int64) {}
 	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = service.NopMetrics{}
+	}
 	return &Backfill{
 		jobs: cfg.Jobs, tg: cfg.Telegram, hashes: cfg.AccessHashes, login: cfg.Login, downloads: cfg.Downloads, finished: cfg.JobFinished,
 		fence: cfg.Fence, pageSize: cfg.PageSize, pageDelay: cfg.PageDelay, idlePoll: cfg.IdlePoll, retry: cfg.RetryPause,
 		breaker:        breaker{n: cfg.BreakerFailures, base: cfg.BreakerBase, max: cfg.BreakerMax},
 		maxJobFailures: cfg.MaxJobFailures, jobFailures: map[int64]int{},
-		now: cfg.Now, after: cfg.After, log: cfg.Log,
+		now: cfg.Now, after: cfg.After, log: cfg.Log, metrics: cfg.Metrics,
 		wake: make(chan struct{}, 1),
 		done: make(chan struct{}),
 	}, nil
@@ -313,6 +320,7 @@ func (b *Backfill) runJob(ctx context.Context, userID int64, job service.Claimed
 		switch {
 		case errors.Is(err, service.ErrJobStateConflict):
 			log.InfoContext(ctx, "Backfill job cancelled; stopped at a page boundary")
+			b.metrics.BackfillJobFinished(ctx, service.JobCancelled)
 			b.jobEnded(ctx, job)
 			return
 		case errors.Is(err, service.ErrFenced):
@@ -324,6 +332,7 @@ func (b *Backfill) runJob(ctx context.Context, userID int64, job service.Claimed
 		}
 		b.breaker.succeeded()
 		b.jobSucceeded(job.ID)
+		b.metrics.BackfillPage(ctx, bp.Scanned, res.Queued)
 		log.DebugContext(ctx, "Backfill page recorded", "cursor_message_id", bp.Cursor, "messages", bp.Scanned,
 			"documents_queued", res.Queued, "documents_skipped", res.Skipped)
 		if res.Queued > 0 && b.downloads != nil {
@@ -415,6 +424,7 @@ func (b *Backfill) failed(ctx context.Context, job service.ClaimedJob, err error
 		pause := b.retry
 		if d, tripped := b.breaker.failed(); tripped {
 			pause = max(pause, d)
+			b.metrics.BreakerTripped(ctx, service.BreakerBackfill)
 			log.WarnContext(ctx, "Too many consecutive backfill failures; pausing backfills",
 				"consecutive_failures", b.breaker.n, "pause", d, "trips", b.breaker.trips)
 		}
@@ -463,9 +473,11 @@ func (b *Backfill) finish(ctx context.Context, job service.ClaimedJob, status se
 	switch {
 	case err == nil:
 		log.InfoContext(bctx, "Backfill job finished", "status", status, "error_class", class)
+		b.metrics.BackfillJobFinished(bctx, status)
 		b.jobEnded(bctx, job)
 	case errors.Is(err, service.ErrJobStateConflict):
 		log.InfoContext(bctx, "Backfill job cancelled before it finished")
+		b.metrics.BackfillJobFinished(bctx, service.JobCancelled)
 		b.jobEnded(bctx, job)
 	default:
 		b.writeFailed(bctx, err, log)

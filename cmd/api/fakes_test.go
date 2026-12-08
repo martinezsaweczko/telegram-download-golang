@@ -12,6 +12,7 @@ import (
 
 	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
 )
 
@@ -58,15 +59,15 @@ func (f *fakeDeps) deps() deps {
 			}
 			return &fakeLock{ev: f.ev, lost: make(chan struct{})}, nil
 		},
-		newTelegram: func(*sql.DB, *config.Config, *slog.Logger, metric.MeterProvider, app.InstanceLock) (app.TelegramClient, error) {
+		newTelegram: func(*sql.DB, *config.Config, *slog.Logger, metric.MeterProvider, *observability.Metrics, app.InstanceLock) (app.TelegramClient, error) {
 			f.ev.add("telegram.new")
 			return newFakeClient(f.ev), nil
 		},
-		newDownloads: func(*sql.DB, *config.Config, *slog.Logger, app.InstanceLock, app.TelegramClient, *service.LoginService) (app.DownloadWorker, error) {
+		newDownloads: func(*sql.DB, *config.Config, *slog.Logger, *observability.Metrics, app.InstanceLock, app.TelegramClient, *service.LoginService) (app.DownloadWorker, error) {
 			f.ev.add("downloads.new")
 			return fakeWorker{ev: f.ev}, nil
 		},
-		newCatalog: func(_ *sql.DB, _ *config.Config, _ *slog.Logger, _ app.InstanceLock, _ app.TelegramClient, _ *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
+		newCatalog: func(_ *sql.DB, _ *config.Config, _ *slog.Logger, _ *observability.Metrics, _ app.InstanceLock, _ app.TelegramClient, _ *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
 			f.ev.add("catalog.new")
 			if downloads == nil {
 				return nil, errors.New("the catalog got no download worker to wake")

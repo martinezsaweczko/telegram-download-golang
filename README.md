@@ -2,7 +2,7 @@
 
 A Go service that downloads PDFs and other files from Telegram channels, signed in as the owner's regular Telegram account. REST calls start download jobs, and subscribed channels are watched for new posts.
 
-> **Status:** Telegram login, the client lifecycle, file storage, the download worker, retention, channel registration, backfill jobs and the live watch of new posts work. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
+> **Status:** feature complete for its first release: Telegram login, the client lifecycle, file storage, the download worker, retention, channel registration, backfill jobs, the live watch of new posts, Prometheus metrics and Kubernetes manifests. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
 
 [![CI](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml)
@@ -61,11 +61,17 @@ AUTH="Authorization: Bearer $TOKEN"
 curl -s -H "$AUTH" localhost:8080/api/v1/telegram/status          # login_state: unauthorized
 curl -s -H "$AUTH" -X POST localhost:8080/api/v1/telegram/login/code
 curl -s -H "$AUTH" localhost:8080/api/v1/telegram/status          # poll until code_sent
-curl -s -H "$AUTH" -X POST localhost:8080/api/v1/telegram/login/code/submit -d '{"code":"12345"}'
+read -rs -p 'Login code: ' CODE; echo
+jq -n --arg code "$CODE" '{code: $code}' | curl -s -H "$AUTH" -X POST localhost:8080/api/v1/telegram/login/code/submit --data-binary @-
+unset CODE
 curl -s -H "$AUTH" localhost:8080/api/v1/telegram/status          # authorized, or password_required
-curl -s -H "$AUTH" -X POST localhost:8080/api/v1/telegram/login/password -d '{"password":"..."}'
+read -rs -p '2FA password: ' PASSWORD; echo
+jq -n --arg password "$PASSWORD" '{password: $password}' | curl -s -H "$AUTH" -X POST localhost:8080/api/v1/telegram/login/password --data-binary @-
+unset PASSWORD
 kill %1
 ```
+
+The code and the password are read without echo and sent through a pipe, so they never appear in the shell history or in the process list.
 
 The login steps return `202 Accepted` at once and run in the background, so a Telegram flood wait never holds a request open; poll the status. The session survives restarts: a service with an authorized session starts as `authorized`.
 
@@ -143,6 +149,8 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-service-name` | `APP_SERVICE_NAME` | `telegram-download-golang` | `service.name` reported in traces and metrics |
 | `-otel-endpoint` | `APP_OTEL_ENDPOINT` | empty | OTLP gRPC trace endpoint as `host:port` (empty disables export) |
 | `-metrics-path` | `APP_METRICS_PATH` | `/metrics` | Prometheus metrics path (empty disables metrics) |
+| `-metrics-address` | `APP_METRICS_ADDRESS` | empty (the `-address`) | Bind address of the metrics listener |
+| `-metrics-port` | `APP_METRICS_PORT` | `9090` | Port of the metrics listener, which serves only the metrics path. `0` serves metrics on the API port instead, as before this setting existed; any other value must differ from `-port` |
 | `-auth-disabled` | `APP_AUTH_DISABLED` | `false` | Serve every API route without a token and load no JWT keys. Internal networks only; see [Running without authentication](#running-without-authentication) |
 | `-jwt-public-key-path` | `APP_JWT_PUBLIC_KEY_PATH` | `keys/public.pem` | JWT RSA public key |
 | `-jwt-private-key-path` | `APP_JWT_PRIVATE_KEY_PATH` | `keys/private.pem` | JWT RSA private key |
@@ -163,7 +171,7 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-mysql-lock-check-timeout` | `APP_MYSQL_LOCK_CHECK_TIMEOUT` | `2s` | Timeout of one lock confirmation (loss is detected within about interval + timeout) |
 | `-session-key` | `APP_SESSION_KEY` | empty | **Secret, required.** Base64 of 32 random bytes (`openssl rand -base64 32`) encrypting the Telegram session |
 | `-session-key-file` | `APP_SESSION_KEY_FILE` | empty | File holding the base64 session key (set only one of the key and the file) |
-| `-telegram-api-id` | `APP_TELEGRAM_API_ID` | empty | **Required.** Your own `api_id` from <https://my.telegram.org> |
+| `-telegram-api-id` | `APP_TELEGRAM_API_ID` | `0` | **Required.** Your own `api_id` from <https://my.telegram.org> |
 | `-telegram-api-hash` | `APP_TELEGRAM_API_HASH` | empty | **Secret, required.** Your own `api_hash` (32 hexadecimal characters) |
 | `-telegram-api-hash-file` | `APP_TELEGRAM_API_HASH_FILE` | empty | File holding the `api_hash` (set only one of the value and the file) |
 | `-telegram-phone` | `APP_TELEGRAM_PHONE` | empty | **Secret, required.** Phone number of the account in international format, e.g. `+34600000000`. The API never accepts a phone number |
@@ -260,12 +268,151 @@ On startup the service checks the root ID, returns interrupted downloads to the 
 | GET | `/api/v1/documents/{id}` | Bearer JWT¹ | One document with its status, skip reason, stored path and SHA-256 |
 | GET | `/api/v1/watch/status` | Bearer JWT¹ | Live watch: enabled, running, last update time, and counts of documents (recorded, skipped, ignored, duplicated, over the cap) and gaps (reported, jobs, dropped, truncated) since the start |
 | POST | `/api/v1/token` | none | **Development only**, exists only with `-jwt-dev-token-endpoint` |
-| GET | `/metrics` | none | Prometheus metrics (path set by `-metrics-path`) |
+| GET | `/metrics` | none | Prometheus metrics (path set by `-metrics-path`), on the **metrics port** (`-metrics-port`, 9090), not the API port; on the API port only with `-metrics-port 0` |
 | GET | `/swagger/` | none | Swagger UI (`/swagger/index.html`) |
 
 ¹ None with `-auth-disabled`: see [Running without authentication](#running-without-authentication).
 
 The Telegram-backed endpoints (`dialogs`, registering a channel) answer `503` until the account is logged in and connected, and `429` with `Retry-After` during a Telegram flood wait. Request bodies are decoded strictly: unknown fields and trailing data are `400`.
+
+## Metrics
+
+`GET /metrics` (`-metrics-path`) serves Prometheus metrics on a listener of its own (`-metrics-port`, default `9090`; `-metrics-address`, default the API's address) that serves nothing else, so the metrics port can be opened to Prometheus without opening the API, and the reverse. `-metrics-port 0` serves them on the API port instead. It exposes the Go runtime and process collectors, the HTTP request metrics (`http_server_requests_total`, `http_server_request_duration_seconds`), gotd's own client metrics, and the application metrics below. Every series also carries `otel_scope_name` (and the empty `otel_scope_version` and `otel_scope_schema_url`); `target_info` holds `service.name` and `service.version`.
+
+Labels never carry a channel, document, job or user ID, a file name or error text: every label value comes from a fixed set, and an unexpected value is reported as `other`. The document, job and storage gauges are read from MySQL and the mount by a background refresher every 30 seconds (5 seconds per read at most); a scrape only reads the last values, so a slow MySQL or mount never holds it. A failed read drops that gauge from the output until it succeeds again, is retried after about 5 seconds, and logs `Metrics refresh failed` once (with its error class) and `Metrics refresh recovered`.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `tgdl_documents_downloaded_total` | counter | | Documents downloaded, stored and recorded `done` |
+| `tgdl_downloaded_bytes_total` | counter | | Bytes of those documents |
+| `tgdl_download_duration_seconds` | histogram | | Duration of a successful download, from the start of the transfer to the file in place (buckets 0.25s to 1h) |
+| `tgdl_downloads_failed_total` | counter | `reason`: `too_large`, `max_attempts`, `channel_not_readable`, `invalid_size`, `bad_path` | Documents given up on |
+| `tgdl_downloads_skipped_total` | counter | `reason`: `noforwards_channel`, `noforwards_message`, `message_deleted`, `no_document`, `document_changed` | Documents the download worker skipped on its refetch. Documents recorded as skipped by a backfill or the live watch are counted in `tgdl_documents{status="skipped"}` and the watch counters |
+| `tgdl_download_retries_total` | counter | `reason`: an error class (`storage_io`, `db`, `hash_mismatch`, `size_mismatch`, `no_access_hash`, `timeout`, `internal`, ...), with every Telegram RPC error folded into `telegram_rpc`, and `telegram_client`, `telegram_flood_wait`, `verdict` | Failed attempts requeued with backoff. Interruptions that refund the attempt (disconnection, flood wait, full storage, shutdown) are not retries |
+| `tgdl_breaker_trips_total` | counter | `component`: `download`, `backfill` | Circuit-breaker pauses after consecutive failures |
+| `tgdl_documents` | gauge | `status`: `queued`, `downloading`, `done`, `skipped`, `failed`, `evicted` | Documents by status |
+| `tgdl_jobs` | gauge | `status`: `queued`, `running`, `done`, `failed`, `cancelled` | Backfill jobs by status |
+| `tgdl_evicted_files_total` | counter | | Files retention deleted |
+| `tgdl_evicted_bytes_total` | counter | | Bytes retention deleted |
+| `tgdl_storage_used_bytes` | gauge | | Storage used, as the eviction threshold measures it |
+| `tgdl_storage_capacity_bytes` | gauge | | Capacity the threshold applies to (`statfs`, or `-storage-capacity-bytes`) |
+| `tgdl_storage_pauses_total` | counter | | Download pauses because the storage is full and nothing is left to evict |
+| `tgdl_telegram_flood_waits_total` | counter | | Telegram flood waits the client honoured |
+| `tgdl_telegram_flood_wait_seconds_total` | counter | | Seconds of those flood waits |
+| `tgdl_telegram_login_state` | gauge | `state`: `unauthorized`, `code_requested`, `code_sent`, `signing_in`, `password_required`, `checking_password`, `authorized`, `failed` | 1 for the current login state, 0 for the others |
+| `tgdl_telegram_connection_state` | gauge | `state`: `unknown`, `connecting`, `connected`, `disconnected` | 1 for the current connection state, 0 for the others |
+| `tgdl_telegram_frozen` | gauge | | 1 when Telegram reported the account frozen |
+| `tgdl_telegram_auth_lost_total` | counter | | Authorizations lost while authorized (session revoked or expired); each needs a new login |
+| `tgdl_watch_updates_total` | counter | `result`: `recorded`, `skipped`, `ignored`, `duplicate`, `over_cap` | Live messages handled, as in `GET /watch/status` |
+| `tgdl_watch_gaps_reported_total` | counter | | Missed-update ranges stored as pending |
+| `tgdl_watch_gap_jobs_total` | counter | | Gap backfill jobs queued |
+| `tgdl_watch_pending_gap_channels` | gauge | | Enabled channels with missed messages not yet queued |
+| `tgdl_watch_running` | gauge | | 1 while the update manager runs |
+| `tgdl_backfill_jobs_finished_total` | counter | `result`: `done`, `failed`, `cancelled` | Backfill jobs ended |
+| `tgdl_backfill_messages_scanned_total` | counter | | Channel messages scanned by backfills |
+| `tgdl_backfill_documents_queued_total` | counter | | Documents backfills queued for download |
+| `tgdl_instance_lock_held` | gauge | | 1 while this process holds the single-instance lock |
+
+The `_total` counters of the live watch restart from zero with the process, like every counter. Useful alerts: `tgdl_telegram_login_state{state="authorized"} == 0` for longer than a few minutes, `increase(tgdl_telegram_auth_lost_total[1h]) > 0`, `tgdl_telegram_frozen == 1`, `increase(tgdl_storage_pauses_total[1h]) > 0`, `tgdl_watch_pending_gap_channels > 0` for hours, `tgdl_documents{status="queued"}` that never falls, and `absent(tgdl_instance_lock_held == 1)`.
+
+## Deploying to Kubernetes
+
+[`deploy/kubernetes/`](deploy/kubernetes/) holds plain manifests with a `kustomization.yaml`: namespace `telegram-download`, a service account without an API token, the CephFS PVC, the Deployment, a ClusterIP Service with an `http` (8080) and a `metrics` (9090) port, a `default-deny-all` NetworkPolicy for the namespace and the service's own NetworkPolicy. Every value to fill in is marked `REPLACE_ME` (`grep -rn REPLACE_ME deploy/kubernetes`): the image digest, the storage class and the MySQL address in the NetworkPolicy. Render them offline with `kubectl kustomize deploy/kubernetes`.
+
+The Deployment runs **one replica with `strategy: Recreate`**, because Telegram invalidates a session used from two processes (`AUTH_KEY_DUPLICATED`) and the MySQL instance lock refuses a second instance. It runs as UID/GID 65532 with a read-only root file system, no capabilities, no privilege escalation and the `RuntimeDefault` seccomp profile. It sets `APP_AUTH_DISABLED=true`: **the NetworkPolicy is then the only access control** of the API and of the Telegram account. Everything in the namespace is denied by default; the API port admits only pods in the namespace labelled `telegram-download.martinezsaweczko/client: "true"`, and the metrics port only Prometheus through the monitoring add-on. Keep the policies applied and use a CNI that enforces them. Egress is limited to the cluster DNS (a NodeLocal DNSCache rule is ready to uncomment), MySQL on 3306, and TCP 443 to Telegram's published address ranges ([`cidr.txt`](https://core.telegram.org/resources/cidr.txt), copied on 2026-12-08). gotd's built-in DC list uses those ranges on 443; Telegram can move DCs or announce ports 80 and 5222 at runtime, which stay closed: see "Telegram DC blocked" in the runbook.
+
+**Access control beyond the NetworkPolicy:** `kubectl port-forward` and any pod created in the namespace reach the API without passing the NetworkPolicy (a port-forward enters through the kubelet), and the API has no authentication. **Restrict `create` on `pods`, `pods/portforward`, `pods/exec` and `pods/attach`, and the label above, to administrators** with RBAC in the `telegram-download` namespace, and do not grant `edit` or `admin` there to anyone else. Only these administrators should hold the label on client pods.
+
+**Probes:** the startup probe allows 5 minutes on `/livez`, because HTTP starts only after MySQL, migrations, the lock, the Telegram connection and the storage reconcile. Liveness then uses `/livez`. Readiness uses `/readyz`, which is ready from the moment HTTP serves until shutdown begins and does not depend on the Telegram login, so a logged-out pod is ready to accept the login. `terminationGracePeriodSeconds` (45) is above `APP_SHUTDOWN_TIMEOUT` (30s).
+
+**Prerequisites:**
+
+- A CephFS storage class and a volume whose root directory is **owned by, or group-writable for, UID/GID 65532**. CephFS often ignores `fsGroup`, so pre-own the directory; the service refuses to start if it cannot create a file in `.tmp/`.
+- An **empty** storage root for the first start.
+- MySQL 8.4 with a dedicated database and user, reached over **TLS** (`tls=true` in the DSN; the service refuses plain text to a non-loopback host). Fill its address into the NetworkPolicy.
+- Your own `api_id` and `api_hash`, and a session key (`openssl rand -base64 32`). Back the key up: without it the stored session is unreadable.
+
+**Steps:**
+
+1. **Create the namespace and the Secret from files**, never from a manifest with values (see [`secret.example.yaml`](deploy/kubernetes/secret.example.yaml); `deploy/kubernetes/secrets/` and filled-in `*secret*.yaml` files are gitignored):
+
+   ```bash
+   kubectl apply -f deploy/kubernetes/namespace.yaml
+   install -d -m 0700 deploy/kubernetes/secrets && cd deploy/kubernetes/secrets && umask 077
+   # Read each value without echo; nothing lands in the shell history.
+   for key in mysql-dsn api-id api-hash phone; do
+     read -rs -p "$key: " value; echo; printf '%s' "$value" > "$key"
+   done; unset value
+   openssl rand -base64 32 | tr -d '\n' > session-key
+   kubectl -n telegram-download create secret generic telegram-download-golang \
+     --from-file=mysql-dsn --from-file=session-key --from-file=api-id --from-file=api-hash --from-file=phone
+   cd - && rm -r deploy/kubernetes/secrets
+   ```
+
+   The DSN has the form `user:password@tcp(mysql.internal:3306)/telegram?tls=true`. Keep a copy of `session-key` in a password manager before the directory is removed.
+
+   The Secret is mounted read-only with mode `0400` and read through the `APP_*_FILE` settings; only `api_id`, which has no file setting and is useless without `api_hash`, comes in as a variable. With `fsGroup` the kubelet makes the files group-readable, so the service logs a warning about each secret file at start; the group is the pod's own (65532).
+
+2. **First start:** uncomment `APP_STORAGE_INIT_ROOT=true` in `deployment.yaml`, set the image **digest** in `kustomization.yaml` (`images: digest: sha256:...`), and apply. Deploy by digest only, never by tag: a tag can be moved to another image. Images are published as `ghcr.io/martinezsaweczko/telegram-download-golang:<version>` by `docker.yml`; take the digest of the release from the registry (`podman manifest inspect docker://ghcr.io/martinezsaweczko/telegram-download-golang:<version>`, or the workflow's output):
+
+   ```bash
+   kubectl apply -k deploy/kubernetes
+   kubectl -n telegram-download logs -f deploy/telegram-download-golang
+   ```
+
+   The service creates the storage marker and records its ID in MySQL. Once it serves, **remove `APP_STORAGE_INIT_ROOT` again** and re-apply: it refuses a non-empty root, so leaving it on only breaks the next start after downloads exist.
+
+3. **Log in** through a port-forward. The API has no authentication, so no token is needed:
+
+   ```bash
+   kubectl -n telegram-download port-forward svc/telegram-download-golang 8080:8080 &
+   curl -s localhost:8080/api/v1/telegram/status                    # unauthorized
+   curl -s -X POST localhost:8080/api/v1/telegram/login/code
+   curl -s localhost:8080/api/v1/telegram/status                    # poll until code_sent
+   read -rs -p 'Login code: ' CODE; echo
+   jq -n --arg code "$CODE" '{code: $code}' | curl -s -X POST localhost:8080/api/v1/telegram/login/code/submit --data-binary @-
+   unset CODE
+   curl -s localhost:8080/api/v1/telegram/status                    # authorized, or password_required
+   read -rs -p '2FA password: ' PASSWORD; echo
+   jq -n --arg password "$PASSWORD" '{password: $password}' | curl -s -X POST localhost:8080/api/v1/telegram/login/password --data-binary @-
+   unset PASSWORD
+   kill %1
+   ```
+
+   The code and the password are read without echo and piped to `curl` (needs [`jq`](https://jqlang.org/)), so they reach neither the shell history nor the process list. The login limits of [Log in to Telegram](#log-in-to-telegram) apply. The session is stored encrypted in MySQL and survives restarts and upgrades.
+
+4. **Register channels** the account already joined, as in [First download](#first-download), through the same port-forward or from a client pod:
+
+   ```bash
+   curl -s localhost:8080/api/v1/telegram/dialogs
+   curl -s -X POST localhost:8080/api/v1/channels -d '{"channel":"@papers"}'
+   curl -s -X POST localhost:8080/api/v1/channels/1234567890/backfill
+   ```
+
+5. **Monitoring (optional):** with the Prometheus Operator, `kubectl apply -k deploy/kubernetes/monitoring` adds a ServiceMonitor and a NetworkPolicy admitting Prometheus from the `monitoring` namespace, both on the `metrics` port only; adjust their labels first.
+
+**Upgrading:** change the image digest and `kubectl apply -k deploy/kubernetes`. Recreate stops the old pod, which shuts down cleanly (the backfill job is checkpointed, the download in progress is requeued, the lock released), before the new one starts; migrations run at its start. Expect a short outage, and never scale above one replica or switch to `RollingUpdate`. A new pod that starts while MySQL still holds the old session's lock exits and is restarted until the lock is free; see the runbook.
+
+**Node failure:** if the node running the pod stops responding, Kubernetes cannot know whether the pod still runs there, and `Recreate` does not guarantee that the old process is gone. **Only the MySQL `GET_LOCK` then prevents a second instance:** the replacement pod waits, crash-looping on the lock, until MySQL drops the old connection. Never force-delete the pod (`kubectl delete pod --force --grace-period=0`) while its node might still run it, and do not kill the old MySQL connection unless the node is confirmed down (powered off or fenced): two live instances make Telegram invalidate the session (`AUTH_KEY_DUPLICATED`).
+
+**Rotating the session key:** there is no re-encryption. A new key cannot read the stored session, so rotating it means a **fresh Telegram login**: replace `session-key` in the Secret, restart the pod, and log in again (step 3). Plan it as a login, with its code request limits.
+
+**Backups:** back up the MySQL database (sessions, update state, channels, jobs and documents) and the CephFS directory, marker file included, together and from the same moment, ideally with the pod scaled to zero. A restored database and a storage that do not match are refused at start (root ID mismatch) or reconciled: files missing from the storage are marked `evicted`, within the reconcile limits. Keep the session key with the backups, but separately from the database dump.
+
+## Operations runbook
+
+| Symptom | Signals | What to do |
+| --- | --- | --- |
+| **Authorization lost** | `failed` / `auth_lost` in `GET /telegram/status`; `tgdl_telegram_auth_lost_total` increases; log `Telegram authorization lost; a new login is required` | The session was terminated from another device or expired. Downloads, backfills and the watch pause and resume after a new login. Check the account's active sessions in an official app, then log in again (step 3 above). Do not retry in a loop: code requests are capped per hour and day. |
+| **Flood wait** | `retry_after_seconds` / `flood_wait` in the status; `tgdl_telegram_flood_waits_total` and `..._seconds_total` increase; log `Telegram flood wait` | Telegram asked to slow down. The client waits it out; downloads and backfills pause and requeue without using attempts. Never restart to "clear" it. If waits recur, raise `-backfill-page-delay`, lower `-download-threads`, or register fewer channels. |
+| **Telegram DC blocked** | Downloads of some channels keep requeueing with `telegram:client` retries (`tgdl_download_retries_total{reason="telegram_client"}`) or time out, while others work; `tgdl_telegram_connection_state` flaps; logs show dial timeouts | The NetworkPolicy allows TCP 443 to Telegram's published ranges only. A file on another DC, or a DC Telegram moved, may sit outside them or need port 80 or 5222. Find the address the pod dials (CNI flow logs, such as Cilium Hubble or Calico flow logs, show dropped egress; or compare against `https://core.telegram.org/resources/cidr.txt`) and widen the Telegram egress rule in `deploy/kubernetes/networkpolicy.yaml`: add the new range, or the port, then re-apply. Never open egress to `0.0.0.0/0` on every port. |
+| **Account frozen** | `tgdl_telegram_frozen == 1`; log `Telegram account is frozen` | No code is requested while frozen. Resolve the freeze in an official Telegram app (appeal); the service cannot. |
+| **Storage full or eviction pause** | `tgdl_storage_pauses_total` increases; `tgdl_storage_used_bytes` near the threshold of `tgdl_storage_capacity_bytes`; log `Storage full and nothing left to evict; pausing downloads` | Nothing evictable is left: the space is used by files the service did not download, or every download is newer than what eviction may delete in one run. Grow the volume or quota, free other files, or lower `-storage-evict-threshold-percent`. Downloads resume on their own after the 10-minute pause. `failed` / `too_large` documents exceed `-storage-max-file-bytes` or the threshold on an empty storage. |
+| **Lock lost or crash loop on the lock** | Log `Instance lock lost; Telegram client stopped` then exit; or at start `instance lock is held by another session ... another instance is running`; `tgdl_instance_lock_held` absent or 0 | Lost: MySQL was unreachable for more than the check interval plus timeout (4s by default) or killed the connection; the pod exits and is restarted. Check MySQL and the network. Held at start: make sure **no other pod or process** for this account and database runs, including on a node that stopped responding (never force-delete its pod) (`kubectl -n telegram-download get pods`, other clusters, a local `make run`). If none does, MySQL still keeps the dead pod's connection until it notices it is gone. List the user-level locks with their owners: `SELECT l.OBJECT_NAME, t.PROCESSLIST_ID, t.PROCESSLIST_USER, t.PROCESSLIST_HOST FROM performance_schema.metadata_locks l JOIN performance_schema.threads t ON t.THREAD_ID = l.OWNER_THREAD_ID WHERE l.OBJECT_TYPE = 'USER LEVEL LOCK'`. The service's lock is named `telegram-download-golang:<database>:<account key>`, or the SHA-256 hex of that when it is longer than 64 characters, as it is with the derived account key; its owner is the service's MySQL user from the old pod's address. `KILL` that `PROCESSLIST_ID`. Never run two instances to "test": Telegram then invalidates the session. |
+| **Crash loop at start, other causes** | `kubectl logs --previous` | `Configuration error`: fix the Secret or environment. `MySQL startup error`: connectivity, TLS or the NetworkPolicy's MySQL CIDR. `storage root has no .telegram-download-golang-root marker file`: the volume is not mounted, or the first start lacked `APP_STORAGE_INIT_ROOT`. `storage root is not writable`: pre-own the directory by 65532. `storage root is not empty` with `APP_STORAGE_INIT_ROOT`: remove the setting. Startup probe failures: raise its `failureThreshold` if the reconcile of a large storage takes longer. |
+| **Mass-reconcile refusal** | Start fails with `too many stored files are missing: N of M done documents have no file` | The storage looks wrong or damaged: a different or empty volume, a failed mount, or lost data. Check what is mounted at `/data/downloads` before anything else. Only if the files are really gone, start once with `APP_STORAGE_ALLOW_MASS_RECONCILE=true` (they are marked `evicted` and never downloaded again), then remove it. |
+| **Storage root mismatch** | Start fails with `storage root does not match the one recorded in MySQL` | The marker's root ID differs from the one in MySQL: another storage is mounted, or the database belongs to another storage (for example, a restored backup). Mount the storage this database uses, or point the service at the database of this storage. Do not delete the marker or set `APP_STORAGE_INIT_ROOT` to get past it. |
+| **Pending gaps** | `tgdl_watch_pending_gap_channels > 0`; `GET /watch/status` gaps reported but few jobs; log `Telegram reported missed channel updates` | Missed live posts wait as pending ranges and are queued as gap jobs at most once per channel per `-watch-gap-cooldown` and once per `-watch-gap-global-interval` overall, never beside the channel's active job. A count that stays up for hours means a channel's job keeps failing or the channel is busy: check `GET /jobs?channel_id=...`. Logs `Gap not backfilled` mean the extent was unknown: run a manual backfill of the channel. |
 
 ## Make targets
 
@@ -291,16 +438,20 @@ The Telegram-backed endpoints (`dialogs`, registering a channel) answer `503` un
 
 ```text
 .
-├── cmd/api/                    # entry point
+├── cmd/api/                    # entry point and wiring
+├── deploy/kubernetes/          # Kubernetes manifests (kustomize) and the monitoring add-on
 ├── docs/                       # generated OpenAPI docs (make swagger)
 ├── internal/
 │   ├── app/                    # lifecycle and route registration
 │   ├── config/                 # flags, APP_* env vars, validation
 │   ├── model/                  # request and response types
-│   ├── observability/          # OpenTelemetry and slog setup
-│   ├── repository/mysql/       # MySQL: session store, instance lock, migrations
-│   ├── service/                # business logic: JWT, Telegram login state machine
-│   ├── telegram/               # gotd adapter: client lifecycle, login, flood waits
+│   ├── observability/          # OpenTelemetry, Prometheus metrics and slog setup
+│   ├── repository/filestore/   # storage root: atomic writes, marker, usage
+│   ├── repository/mysql/       # MySQL: sessions, lock, queues, update state, migrations
+│   ├── secretbox/              # session encryption
+│   ├── service/                # business logic: login, channels, jobs, retention, watch
+│   ├── telegram/               # gotd adapter: client lifecycle, login, files, updates
+│   ├── worker/                 # download worker, backfill runner, live watch runner
 │   └── transport/http/
 │       ├── handlers/           # HTTP handlers
 │       ├── middleware/         # middleware chain and authorization
@@ -308,8 +459,6 @@ The Telegram-backed endpoints (`dialogs`, registering a channel) answer `503` un
 ├── Dockerfile                  # multi-stage, distroless, non-root
 └── .goreleaser.yaml            # release binaries and archives
 ```
-
-The planned storage and worker packages are listed in [`AGENTS.md`](AGENTS.md).
 
 ## CI/CD
 

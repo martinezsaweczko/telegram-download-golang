@@ -23,22 +23,24 @@ const (
 )
 
 type harness struct {
-	clock  *clock
-	docs   *fakeDocs
-	files  *fakeFiles
-	tg     *fakeTelegram
-	login  *fakeLogin
-	fence  chan struct{}
-	worker *Worker
+	clock   *clock
+	docs    *fakeDocs
+	files   *fakeFiles
+	tg      *fakeTelegram
+	login   *fakeLogin
+	fence   chan struct{}
+	metrics *recMetrics
+	worker  *Worker
 }
 
 func newHarness(t *testing.T, threshold int) *harness {
 	t.Helper()
 	h := &harness{clock: newClock(), files: newFakeFiles(capacity), tg: newFakeTelegram(),
-		login: newFakeLogin(service.StateAuthorized), fence: make(chan struct{})}
+		login: newFakeLogin(service.StateAuthorized), fence: make(chan struct{}), metrics: &recMetrics{}}
 	h.docs = newFakeDocs(h.clock)
 	retention, err := service.NewRetention(service.RetentionConfig{
 		Store: h.files, Documents: h.docs, ThresholdPercent: threshold, MaxFileBytes: maxFile, Batch: 1,
+		Metrics: h.metrics,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -47,6 +49,7 @@ func newHarness(t *testing.T, threshold int) *harness {
 		Documents: h.docs, Files: h.files, Telegram: h.tg, AccessHashes: fakeHashes{}, Login: h.login,
 		Retention: retention, MaxAttempts: maxAttempts, Fence: h.fence,
 		Now: h.clock.Now, After: h.clock.After, Rand: func(int64) int64 { return 0 },
+		Metrics: h.metrics,
 	})
 	if err != nil {
 		t.Fatal(err)

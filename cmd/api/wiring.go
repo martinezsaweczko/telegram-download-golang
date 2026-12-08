@@ -11,6 +11,7 @@ import (
 
 	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/repository/filestore"
 	mysqlrepo "github.com/martinezsaweczko/telegram-download-golang/internal/repository/mysql"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/secretbox"
@@ -33,14 +34,15 @@ type deps struct {
 	// acquireLock takes the single-instance lock on db.
 	acquireLock func(ctx context.Context, db *sql.DB, cfg *config.Config, database string, log *slog.Logger) (app.InstanceLock, error)
 	// newTelegram builds the Telegram client; it does not connect. The
-	// client stops persisting its session once lock is lost.
-	newTelegram func(db *sql.DB, cfg *config.Config, log *slog.Logger, meter metric.MeterProvider, lock app.InstanceLock) (app.TelegramClient, error)
+	// client stops persisting its session once lock is lost. meter
+	// receives gotd's own metrics, metrics the application's.
+	newTelegram func(db *sql.DB, cfg *config.Config, log *slog.Logger, meter metric.MeterProvider, metrics *observability.Metrics, lock app.InstanceLock) (app.TelegramClient, error)
 	// newDownloads builds the download worker on the storage root and the
 	// document queue.
-	newDownloads func(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error)
+	newDownloads func(db *sql.DB, cfg *config.Config, log *slog.Logger, metrics *observability.Metrics, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error)
 	// newCatalog builds the channel, job and document services and the
 	// backfill runner.
-	newCatalog func(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error)
+	newCatalog func(db *sql.DB, cfg *config.Config, log *slog.Logger, metrics *observability.Metrics, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error)
 	// started, when set, is called once the application serves. Tests use
 	// it to wait without polling.
 	started func()
@@ -78,7 +80,7 @@ func acquireInstanceLock(ctx context.Context, db *sql.DB, cfg *config.Config, da
 
 // newTelegramClient builds the Telegram client on the encrypted MySQL
 // session store.
-func newTelegramClient(db *sql.DB, cfg *config.Config, log *slog.Logger, meter metric.MeterProvider, lock app.InstanceLock) (app.TelegramClient, error) {
+func newTelegramClient(db *sql.DB, cfg *config.Config, log *slog.Logger, meter metric.MeterProvider, metrics *observability.Metrics, lock app.InstanceLock) (app.TelegramClient, error) {
 	box, err := secretbox.New(cfg.Session.Key.Bytes(), sessionKeyVersion)
 	if err != nil {
 		return nil, fmt.Errorf("session encryption: %w", err)
@@ -106,6 +108,7 @@ func newTelegramClient(db *sql.DB, cfg *config.Config, log *slog.Logger, meter m
 		DownloadThreads: cfg.Download.Threads,
 		AccessHashes:    fencedAccessHashes{store: updateState, lost: lock.Lost()},
 		Updates:         updates,
+		Metrics:         recorder[service.TelegramMetrics](metrics),
 	})
 	if err != nil {
 		return nil, err
@@ -117,8 +120,8 @@ func newTelegramClient(db *sql.DB, cfg *config.Config, log *slog.Logger, meter m
 // marker or not writable, and builds the download worker with retention
 // on it. Starting it first checks the marker's root ID against MySQL. The
 // worker and retention write and delete nothing once the instance lock is
-// lost.
-func newDownloadWorker(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error) {
+// lost. metrics observes the storage usage and the documents by status.
+func newDownloadWorker(db *sql.DB, cfg *config.Config, log *slog.Logger, metrics *observability.Metrics, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService) (app.DownloadWorker, error) {
 	store, err := filestore.Open(filestore.Config{
 		Root:         cfg.Storage.Root,
 		InitRoot:     cfg.Storage.InitRoot,
@@ -144,6 +147,7 @@ func newDownloadWorker(db *sql.DB, cfg *config.Config, log *slog.Logger, lock ap
 		AllowMassReconcile:         cfg.Storage.AllowMassReconcile,
 		Fence:                      lock.Lost(),
 		Log:                        log,
+		Metrics:                    recorder[service.RetentionMetrics](metrics),
 	})
 	if err != nil {
 		return nil, errors.Join(err, store.Close())
@@ -159,10 +163,13 @@ func newDownloadWorker(db *sql.DB, cfg *config.Config, log *slog.Logger, lock ap
 		BreakerFailures: cfg.Download.BreakerFailures,
 		Fence:           lock.Lost(),
 		Log:             log,
+		Metrics:         recorder[service.DownloadMetrics](metrics),
 	})
 	if err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
+	metrics.ObserveStorage(retention)
+	metrics.ObserveDocuments(docs)
 	return &downloads{worker: w, store: store, roots: mysqlrepo.NewStorageRootStore(db), initRoot: cfg.Storage.InitRoot}, nil
 }
 
@@ -212,8 +219,9 @@ func (d *downloads) Shutdown(ctx context.Context) error {
 // watch. The runner and the watch wake the download worker after queueing
 // documents; a new job, manual or gap, wakes the runner. A channel change
 // refreshes the watch's channel cache. None writes once the instance lock
-// is lost.
-func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
+// is lost. metrics observes the jobs by status, the pending gaps and the
+// watch's counters.
+func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, metrics *observability.Metrics, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
 	channels := mysqlrepo.NewChannelStore(db)
 	jobs := mysqlrepo.NewJobStore(db)
 	var waker worker.Waker
@@ -237,6 +245,7 @@ func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.Insta
 		BreakerFailures: cfg.Backfill.BreakerFailures,
 		MaxJobFailures:  cfg.Backfill.MaxJobFailures,
 		Log:             log,
+		Metrics:         recorder[service.BackfillMetrics](metrics),
 	})
 	if err != nil {
 		return nil, err
@@ -287,10 +296,23 @@ func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.Insta
 	if err != nil {
 		return nil, err
 	}
+	metrics.ObserveJobs(jobs)
+	metrics.ObserveWatch(watchService)
 	return &app.Catalog{
 		Channels: channelService, Jobs: jobService, Documents: documentService, Backfill: runner,
 		Watch: watch, WatchStatus: watchService,
 	}, nil
+}
+
+// recorder returns m as the recorder R, or nil (no recorder) for a nil m,
+// so a component never holds a typed nil.
+func recorder[R any](m *observability.Metrics) R {
+	var r R
+	if m == nil {
+		return r
+	}
+	r, _ = any(m).(R)
+	return r
 }
 
 // fencedUpdateState stores the update state (pts, qts, date, seq and the

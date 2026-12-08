@@ -136,7 +136,7 @@ func (app *App) registerRoutes() error {
 
 	// Probes and metrics scrapes are logged at Debug to keep the logs readable.
 	quietPaths := []string{handlers.LivenessPath, handlers.ReadinessPath, app.basePath + "/health"}
-	if metricsPath != "" {
+	if metricsPath != "" && app.metricsServer == nil {
 		quietPaths = append(quietPaths, metricsPath)
 	}
 
@@ -167,6 +167,13 @@ func (app *App) registerRoutes() error {
 	case metricsPath == "":
 	case app.observability.MetricsHandler == nil:
 		app.log.Warn("Metrics path configured but no metrics handler provided; metrics endpoint disabled", "path", metricsPath)
+	case app.metricsServer != nil:
+		// Its own listener: only the metrics path, with no API route, no
+		// probe and no CORS, so the port can be opened to the monitoring
+		// system alone. Scrapes are not traced.
+		app.log.Info("Registering metrics handler on the metrics listener", "path", metricsPath)
+		app.metricsServer.Use(middleware.Logging(app.log, metricsPath), middleware.Recovery(app.log))
+		app.handlers.metricsHandler.RegisterRoutes(app.metricsServer, app.observability.MetricsHandler)
 	default:
 		app.log.Info("Registering metrics handler", "path", metricsPath)
 		app.handlers.metricsHandler.RegisterRoutes(app.server, app.observability.MetricsHandler)

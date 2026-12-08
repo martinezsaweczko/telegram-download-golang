@@ -150,6 +150,61 @@ func TestRunServesUntilSIGTERM(t *testing.T) {
 	}
 }
 
+// TestRunServesMetricsOnTheMetricsPort boots the wiring with a separate
+// metrics port and checks that metrics are served there only.
+func TestRunServesMetricsOnTheMetricsPort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("boots the full application")
+	}
+	env := baseEnv(t, t.TempDir())
+	env["APP_METRICS_PATH"] = "/metrics"
+	env["APP_METRICS_PORT"] = strconv.Itoa(freePort(t))
+	f := newFakeDeps()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	var stderr strings.Builder
+	go func() { done <- runWith(ctx, nil, lookupFrom(env), io.Discard, &stderr, f.deps()) }()
+	t.Cleanup(func() {
+		cancel()
+		if code := <-done; code != 0 {
+			t.Errorf("run() = %d, want 0 (stderr %q)", code, stderr.String())
+		}
+	})
+	select {
+	case <-f.started:
+	case code := <-done:
+		done <- code
+		t.Fatalf("run() exited early with %d: %s", code, stderr.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not start")
+	}
+
+	api := "http://127.0.0.1:" + env["APP_PORT"]
+	metrics := "http://127.0.0.1:" + env["APP_METRICS_PORT"]
+	tests := []struct {
+		url  string
+		want int
+	}{
+		{metrics + "/metrics", http.StatusOK},
+		{api + "/metrics", http.StatusNotFound},
+		{metrics + "/livez", http.StatusNotFound},
+		{metrics + "/api/v1/version", http.StatusNotFound},
+		{api + "/livez", http.StatusOK},
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, tt := range tests {
+		resp, err := client.Get(tt.url)
+		if err != nil {
+			t.Errorf("GET %s: %v", tt.url, err)
+			continue
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tt.want {
+			t.Errorf("GET %s = %d, want %d", tt.url, resp.StatusCode, tt.want)
+		}
+	}
+}
+
 func TestRunWithLockHeldNeverCreatesTheClient(t *testing.T) {
 	dir := t.TempDir()
 	env := baseEnv(t, dir)

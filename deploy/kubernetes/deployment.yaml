@@ -1,0 +1,196 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telegram-download-golang
+  labels:
+    app.kubernetes.io/name: telegram-download-golang
+spec:
+  # Exactly one replica, replaced with Recreate, never RollingUpdate.
+  #
+  # The Telegram session is a credential for the whole account. If two
+  # processes send requests over it at the same time, Telegram answers
+  # AUTH_KEY_DUPLICATED, invalidates the session and forces a new login
+  # (with its code request limits). The service also takes a MySQL GET_LOCK
+  # named after the database and the account before it connects: a second
+  # pod fails at startup ("another instance is running"), and a pod that
+  # loses the lock stops its Telegram client at once and exits. Recreate
+  # stops the old pod before the new one starts, so an upgrade never
+  # crash-loops on the lock and never overlaps two clients.
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telegram-download-golang
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telegram-download-golang
+    spec:
+      serviceAccountName: telegram-download-golang
+      automountServiceAccountToken: false
+      # No Service environment variables: the service reads only APP_*.
+      enableServiceLinks: false
+      # Above the service's shutdown deadline (APP_SHUTDOWN_TIMEOUT, 30s):
+      # on SIGTERM it stops HTTP and the live watch, checkpoints the
+      # backfill job, requeues the download in progress, stops the
+      # Telegram client and releases the lock, all within that deadline.
+      # The margin covers the kubelet's own delays before SIGKILL.
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        # The distroless "nonroot" user of the image.
+        runAsUser: 65532
+        runAsGroup: 65532
+        # fsGroup makes the Secret volume readable by the group, so the
+        # service logs a warning that a secret file is group-readable (the
+        # group is the pod's own, 65532). CephFS volumes may ignore fsGroup
+        # entirely: pre-own the storage directory by 65532 (see pvc.yaml).
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          # By digest only: a tag can be moved to another image. Set it in
+          # kustomization.yaml (images: digest).
+          image: ghcr.io/martinezsaweczko/telegram-download-golang@sha256:REPLACE_ME
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            # Serves only /metrics (APP_METRICS_PORT); no API route.
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            # No authentication: every API route, including the Telegram
+            # login, is open to whoever reaches port 8080. The
+            # NetworkPolicy is then the only access control: keep it
+            # applied, and keep the Service ClusterIP-only.
+            - name: APP_AUTH_DISABLED
+              value: "true"
+            - name: APP_STORAGE_ROOT
+              value: /data/downloads
+            # First start on a new, empty volume only: creates the storage
+            # marker file and records its ID in MySQL. The service refuses
+            # a root without the marker, so nothing lands in an unmounted
+            # directory. Uncomment for one start, then remove it again.
+            # - name: APP_STORAGE_INIT_ROOT
+            #   value: "true"
+            - name: APP_SHUTDOWN_TIMEOUT
+              value: 30s
+            - name: APP_LOG_LEVEL
+              value: info
+            - name: APP_METRICS_PORT
+              value: "9090"
+            # Secrets come from files of the read-only Secret volume, never
+            # from environment variables or flags.
+            - name: APP_MYSQL_DSN_FILE
+              value: /run/secrets/telegram-download/mysql-dsn
+            - name: APP_SESSION_KEY_FILE
+              value: /run/secrets/telegram-download/session-key
+            - name: APP_TELEGRAM_API_HASH_FILE
+              value: /run/secrets/telegram-download/api-hash
+            - name: APP_TELEGRAM_PHONE_FILE
+              value: /run/secrets/telegram-download/phone
+            # api_id has no *_FILE setting. It identifies the application
+            # and is useless without api_hash, so it is read from the same
+            # Secret as a plain variable.
+            - name: APP_TELEGRAM_API_ID
+              valueFrom:
+                secretKeyRef:
+                  name: telegram-download-golang
+                  key: api-id
+            # Lets the Go runtime collect harder before reaching the
+            # memory limit instead of being OOM-killed.
+            - name: GOMEMLIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+          # HTTP starts last, after MySQL, migrations, the instance lock,
+          # the Telegram connection (APP_TELEGRAM_START_TIMEOUT, 1 minute)
+          # and the storage reconcile, which checks every downloaded file
+          # on CephFS. Five minutes covers a large storage; liveness and
+          # readiness start only once this succeeds.
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          # The process serves HTTP. It does not touch MySQL or Telegram, so
+          # an outage of either never restarts the pod.
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Ready from the moment HTTP serves until shutdown begins. It does
+          # not depend on the Telegram login, so a logged-out service is
+          # ready and accepts the login through the API.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # One download at a time with 2 parallel part requests (4 at
+          # most, APP_DOWNLOAD_THREADS) of 512 KiB, written straight to a
+          # temporary file on the mount: a few MiB of buffers. The rest is
+          # the Go runtime, the MySQL pool (10 connections), the gotd client
+          # and the update manager, which together idle well under 64 MiB.
+          # Decrypting and hashing at the measured 1 to 5 MB/s takes a few
+          # percent of a core. The limits leave room for startup (TLS,
+          # migrations, reconcile) and bursts of updates or dialog listings.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: downloads
+              mountPath: /data/downloads
+            - name: secrets
+              mountPath: /run/secrets/telegram-download
+              readOnly: true
+            # Nothing in the service writes here (temporary download files
+            # live in .tmp/ on the storage mount); this only keeps a
+            # library that might from failing on the read-only root.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: downloads
+          persistentVolumeClaim:
+            claimName: telegram-download-golang-downloads
+        - name: secrets
+          secret:
+            secretName: telegram-download-golang
+            defaultMode: 0400
+            items:
+              - key: mysql-dsn
+                path: mysql-dsn
+              - key: session-key
+                path: session-key
+              - key: api-hash
+                path: api-hash
+              - key: phone
+                path: phone
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

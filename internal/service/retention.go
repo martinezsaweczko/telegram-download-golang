@@ -108,6 +108,8 @@ type RetentionConfig struct {
 	Fence <-chan struct{}
 	// Log receives eviction summaries: counts and bytes, never file names.
 	Log *slog.Logger
+	// Metrics receives each eviction; nil records nothing.
+	Metrics RetentionMetrics
 }
 
 // Retention keeps the storage below its threshold by evicting the oldest
@@ -136,6 +138,7 @@ type Retention struct {
 	allowMass  bool
 	fence      <-chan struct{}
 	log        *slog.Logger
+	metrics    RetentionMetrics
 }
 
 // NewRetention validates cfg.
@@ -173,6 +176,9 @@ func NewRetention(cfg RetentionConfig) (*Retention, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = NopMetrics{}
+	}
 	return &Retention{
 		store:      cfg.Store,
 		docs:       cfg.Documents,
@@ -188,6 +194,7 @@ func NewRetention(cfg RetentionConfig) (*Retention, error) {
 		allowMass:  cfg.AllowMassReconcile,
 		fence:      cfg.Fence,
 		log:        cfg.Log,
+		metrics:    cfg.Metrics,
 	}, nil
 }
 
@@ -226,6 +233,13 @@ func (r *Retention) measure(ctx context.Context) (DiskUsage, error) {
 	}
 	used := max(min(u.UsedBytes, sum), 0)
 	return DiskUsage{UsedBytes: used, AvailableBytes: max(min(u.AvailableBytes, satSub(r.capacity, used)), 0)}, nil
+}
+
+// Usage returns the usage the eviction threshold applies to: the file
+// system's, or with a configured capacity the smaller of its used bytes and
+// the done documents' size, against that capacity. It deletes nothing.
+func (r *Retention) Usage(ctx context.Context) (DiskUsage, error) {
+	return r.measure(ctx)
 }
 
 // EvictionResult summarizes an eviction run.
@@ -359,6 +373,7 @@ func (r *Retention) evict(ctx context.Context, res EvictionResult, extra, protec
 				return res, fmt.Errorf("marking document %d evicted: %w", d.ID, WithClass(ClassDB, err))
 			}
 			progress = true
+			r.metrics.Evicted(ctx, d.SizeBytes)
 			res.Evicted++
 			res.Bytes = satAdd(res.Bytes, d.SizeBytes)
 			res.Usage.UsedBytes = max(satSub(res.Usage.UsedBytes, d.SizeBytes), 0)

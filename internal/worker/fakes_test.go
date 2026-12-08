@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -531,4 +532,48 @@ func (l *fakeLogin) set(state service.LoginState) {
 	l.state = state
 	close(l.changed)
 	l.changed = make(chan struct{})
+}
+
+// recMetrics records every metric event as a short string.
+type recMetrics struct {
+	mu     sync.Mutex
+	events []string
+}
+
+var (
+	_ service.DownloadMetrics  = (*recMetrics)(nil)
+	_ service.RetentionMetrics = (*recMetrics)(nil)
+	_ service.BackfillMetrics  = (*recMetrics)(nil)
+)
+
+func (m *recMetrics) add(format string, args ...any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = append(m.events, fmt.Sprintf(format, args...))
+}
+
+func (m *recMetrics) got() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.events)
+}
+
+func (m *recMetrics) Downloaded(_ context.Context, bytes int64, took time.Duration) {
+	m.add("downloaded %d %s", bytes, took)
+}
+func (m *recMetrics) DownloadFailed(_ context.Context, r service.FailReason) { m.add("failed %s", r) }
+func (m *recMetrics) DownloadSkipped(_ context.Context, r service.SkipReason) {
+	m.add("skipped %s", r)
+}
+func (m *recMetrics) DownloadRetried(_ context.Context, class string) { m.add("retried %s", class) }
+func (m *recMetrics) StoragePaused(context.Context)                   { m.add("storage paused") }
+func (m *recMetrics) BreakerTripped(_ context.Context, c service.BreakerComponent) {
+	m.add("breaker %s", c)
+}
+func (m *recMetrics) Evicted(_ context.Context, bytes int64) { m.add("evicted %d", bytes) }
+func (m *recMetrics) BackfillPage(_ context.Context, scanned, queued int) {
+	m.add("page %d %d", scanned, queued)
+}
+func (m *recMetrics) BackfillJobFinished(_ context.Context, s service.JobStatus) {
+	m.add("job %s", s)
 }

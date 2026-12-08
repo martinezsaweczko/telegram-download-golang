@@ -1,0 +1,108 @@
+# With APP_AUTH_DISABLED=true this policy is the only access control of the
+# API, and with it of the Telegram account: keep it applied. It needs a CNI
+# that enforces NetworkPolicy (Calico, Cilium, ...); without one it is
+# silently ignored. Policies are additive: networkpolicy-default-deny.yaml
+# denies everything else in the namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: telegram-download-golang
+  labels:
+    app.kubernetes.io/name: telegram-download-golang
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: telegram-download-golang
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # The API port, only from pods in this namespace that carry this label.
+    # The key is deliberate and specific to this service, so no pod gets
+    # access by a generic label. Anyone who can create pods or use
+    # pods/portforward in this namespace can still reach the API: restrict
+    # those verbs to admins with RBAC (see the README). Kubelet probes come
+    # from the node and are not affected on common CNIs.
+    - from:
+        - podSelector:
+            matchLabels:
+              telegram-download.martinezsaweczko/client: "true"
+      ports:
+        - port: http
+          protocol: TCP
+    # The metrics port is opened to Prometheus by the monitoring/ add-on
+    # (networkpolicy-prometheus.yaml), never to API clients.
+  egress:
+    # DNS, to the cluster resolver only.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # Clusters running NodeLocal DNSCache answer on a link-local address of
+    # each node instead; uncomment if the pod's /etc/resolv.conf names it:
+    # - to:
+    #     - ipBlock:
+    #         cidr: 169.254.20.10/32
+    #   ports:
+    #     - port: 53
+    #       protocol: UDP
+    #     - port: 53
+    #       protocol: TCP
+    # MySQL. Replace with the server's address (a.b.c.d/32), or with a
+    # namespaceSelector/podSelector when MySQL runs in the cluster. Left as
+    # a placeholder, the API server rejects the policy, so a forgotten value
+    # fails loudly instead of opening the port to everything.
+    - to:
+        - ipBlock:
+            cidr: REPLACE_ME_MYSQL_CIDR
+      ports:
+        - port: 3306
+          protocol: TCP
+    # Telegram (MTProto over TCP), port 443 only, to Telegram's published
+    # ranges as fetched from https://core.telegram.org/resources/cidr.txt on
+    # 2026-12-08. gotd's built-in DC list (github.com/gotd/td v0.166.1,
+    # telegram/dcs/prod.go) dials port 443 inside these ranges. Telegram
+    # changes them without notice, and its runtime config (help.getConfig)
+    # can also name ports 80 and 5222, which this policy leaves closed. When
+    # a DC is blocked, downloads from it stall: see "Telegram DC blocked" in
+    # the README's runbook, then refresh this list (or add the port) here.
+    - to:
+        - ipBlock:
+            cidr: 91.105.192.0/23
+        - ipBlock:
+            cidr: 91.108.4.0/22
+        - ipBlock:
+            cidr: 91.108.8.0/22
+        - ipBlock:
+            cidr: 91.108.12.0/22
+        - ipBlock:
+            cidr: 91.108.16.0/22
+        - ipBlock:
+            cidr: 91.108.20.0/22
+        - ipBlock:
+            cidr: 91.108.56.0/22
+        - ipBlock:
+            cidr: 149.154.160.0/20
+        - ipBlock:
+            cidr: 185.76.151.0/24
+        - ipBlock:
+            cidr: 2001:67c:4e8::/48
+        - ipBlock:
+            cidr: 2001:b28:f23c::/48
+        - ipBlock:
+            cidr: 2001:b28:f23d::/48
+        - ipBlock:
+            cidr: 2001:b28:f23f::/48
+        - ipBlock:
+            cidr: 2a0a:f280::/32
+      ports:
+        - port: 443
+          protocol: TCP

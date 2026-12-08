@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -70,7 +71,32 @@ func startCluster(t *testing.T, setup func(d *tgtest.Dispatcher)) *cluster.Clust
 
 func newClusterClient(t *testing.T, c *cluster.Cluster, store SessionStore) *Client {
 	t.Helper()
+	return newClusterClientWith(t, c, store, nil)
+}
+
+// floodCounter records the flood waits the client reports.
+type floodCounter struct {
+	mu    sync.Mutex
+	waits []time.Duration
+}
+
+func (f *floodCounter) FloodWait(_ context.Context, d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.waits = append(f.waits, d)
+}
+
+func (f *floodCounter) got() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.waits)
+}
+
+// newClusterClientWith is newClusterClient with metrics.
+func newClusterClientWith(t *testing.T, c *cluster.Cluster, store SessionStore, metrics service.TelegramMetrics) *Client {
+	t.Helper()
 	client, err := New(Config{
+		Metrics: metrics,
 		APIID:   testAPIID,
 		APIHash: testAPIHash,
 		Phone:   testPhone,
@@ -113,7 +139,8 @@ func TestClientLifecycleAndLogin(t *testing.T) {
 		})
 	})
 	store := &lockedStore{}
-	client := newClusterClient(t, c, store)
+	floods := &floodCounter{}
+	client := newClusterClientWith(t, c, store, floods)
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -142,6 +169,9 @@ func TestClientLifecycleAndLogin(t *testing.T) {
 	}
 	if until := client.ConnectionStatus().FloodWaitUntil; until.IsZero() {
 		t.Error("the flood wait was not reported")
+	}
+	if got := floods.got(); !slices.Equal(got, []time.Duration{time.Second}) {
+		t.Errorf("flood waits counted = %v, want one of 1s", got)
 	}
 	if st, err := client.AuthStatus(ctx); err != nil || !st.Authorized {
 		t.Errorf("AuthStatus() = %+v, %v", st, err)

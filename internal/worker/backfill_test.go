@@ -259,24 +259,25 @@ func (w *countWaker) count() int {
 }
 
 type bfHarness struct {
-	clock  *clock
-	queue  *fakeQueue
-	hist   *fakeHistory
-	login  *fakeLogin
-	waker  *countWaker
-	fence  chan struct{}
-	runner *Backfill
+	clock   *clock
+	queue   *fakeQueue
+	hist    *fakeHistory
+	login   *fakeLogin
+	waker   *countWaker
+	fence   chan struct{}
+	metrics *recMetrics
+	runner  *Backfill
 }
 
 func newBFHarness(t *testing.T, messages, pageSize int) *bfHarness {
 	t.Helper()
 	h := &bfHarness{clock: newClock(), queue: newFakeQueue(), hist: newFakeHistory(messages),
-		login: newFakeLogin(service.StateAuthorized), waker: &countWaker{}, fence: make(chan struct{})}
+		login: newFakeLogin(service.StateAuthorized), waker: &countWaker{}, fence: make(chan struct{}), metrics: &recMetrics{}}
 	var err error
 	h.runner, err = NewBackfill(BackfillConfig{
 		Jobs: h.queue, Telegram: h.hist, AccessHashes: fakeHashes{}, Login: h.login, Downloads: h.waker, Fence: h.fence,
 		PageSize: pageSize, PageDelay: bfPageDelay, IdlePoll: bfIdlePoll, BreakerFailures: 3,
-		Now: h.clock.Now, After: h.clock.After,
+		Now: h.clock.Now, After: h.clock.After, Metrics: h.metrics,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -1,0 +1,22 @@
+# Optional add-on for clusters running the Prometheus Operator: a
+# ServiceMonitor and a NetworkPolicy letting Prometheus scrape the pod.
+#
+# Both target only the "metrics" port (9090), a separate listener that
+# serves /metrics and nothing else: no API route, no probe, no Telegram
+# endpoint. Prometheus therefore gets no access to the unauthenticated API
+# on port 8080, and API clients get no access to the metrics. Keep
+# APP_METRICS_PORT set in the Deployment; with 0 the metrics move back to
+# the API port and this add-on scrapes nothing.
+#
+# Apply it after the base (it does not include it):
+#   kubectl apply -k deploy/kubernetes
+#   kubectl apply -k deploy/kubernetes/monitoring
+# Adjust the Prometheus namespace and labels in both files to your setup.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: telegram-download
+
+resources:
+  - servicemonitor.yaml
+  - networkpolicy-prometheus.yaml

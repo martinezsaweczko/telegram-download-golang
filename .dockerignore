@@ -18,7 +18,16 @@ profile.cov
 # Secrets: signing keys and env files are mounted at runtime, never copied
 keys
 .env
+.env.*
 *.pem
+secrets
+*.session
+
+# Runtime data: the Telegram session and downloaded files never enter the
+# build context
+session
+downloads
+data
 
 # Documentation not needed to build (docs/ is kept: it is compiled in)
 *.md
@@ -27,3 +36,6 @@ LICENSE
 # Docker files themselves
 Dockerfile
 .dockerignore
+
+# Deployment manifests are not needed to build (and may sit beside local secrets)
+deploy

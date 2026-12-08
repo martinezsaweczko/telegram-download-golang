@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1097,5 +1098,38 @@ func TestLoginChangedSignalsEveryStateChange(t *testing.T) {
 	case <-next:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Changed() not closed after code_requested -> code_sent")
+	}
+}
+
+// authLostCounter counts AuthLost calls.
+type authLostCounter struct{ n atomic.Int32 }
+
+func (c *authLostCounter) AuthLost(context.Context) { c.n.Add(1) }
+
+func TestLoginCountsLostAuthorizations(t *testing.T) {
+	counter := &authLostCounter{}
+	h := newHarnessWith(t, func(cfg *service.LoginServiceConfig, _ *fakeAuth) { cfg.Metrics = counter })
+
+	// A code that expires ends the attempt, but loses no authorization.
+	h.toCodeSent(t)
+	h.clock.advance(codeExpiry)
+	mustState(t, h.state(t), service.StateFailed, service.ReasonCodeExpired)
+	if n := counter.n.Load(); n != 0 {
+		t.Fatalf("AuthLost counted %d times for an expired code", n)
+	}
+
+	h.clock.advance(codeInterval)
+	h.toCodeSent(t)
+	if _, err := h.svc.SubmitCode(t.Context(), testCode); err != nil {
+		t.Fatal(err)
+	}
+	h.reply(stepResult{user: testUser})
+	mustState(t, h.state(t), service.StateAuthorized, "")
+	h.conn.set(service.ConnectionStatus{State: service.ConnectionConnected, AuthLost: true})
+	mustState(t, h.state(t), service.StateFailed, service.ReasonAuthLost)
+	// Reading the state again does not count the same loss twice.
+	h.state(t)
+	if n := counter.n.Load(); n != 1 {
+		t.Errorf("AuthLost counted %d times, want 1", n)
 	}
 }

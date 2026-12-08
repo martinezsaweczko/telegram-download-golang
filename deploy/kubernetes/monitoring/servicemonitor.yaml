@@ -1,0 +1,20 @@
+# Scrapes GET /metrics (APP_METRICS_PATH) on the metrics port every 30s.
+# The queue and storage gauges are refreshed every 30s by the service, so
+# a shorter interval adds no information.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: telegram-download-golang
+  labels:
+    app.kubernetes.io/name: telegram-download-golang
+    # Match your Prometheus' serviceMonitorSelector, for example:
+    # release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telegram-download-golang
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
