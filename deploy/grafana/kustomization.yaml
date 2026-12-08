@@ -1,0 +1,23 @@
+# Grafana dashboard as a ConfigMap, for Grafana's dashboard sidecar
+# (kube-prometheus-stack and the Grafana Helm chart pick up ConfigMaps
+# labelled grafana_dashboard: "1"). Apply it in the namespace your Grafana
+# sidecar watches:
+#
+#   kubectl apply -k deploy/grafana -n <grafana-namespace>
+#
+# Without the sidecar, import telegram-download-golang.json in Grafana
+# (Dashboards > New > Import) instead.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+generatorOptions:
+  disableNameSuffixHash: true
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/name: telegram-download-golang
+    app.kubernetes.io/component: dashboard
+
+configMapGenerator:
+  - name: telegram-download-golang-dashboard
+    files:
+      - telegram-download-golang.json

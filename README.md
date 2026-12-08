@@ -279,6 +279,8 @@ The Telegram-backed endpoints (`dialogs`, registering a channel) answer `503` un
 
 `GET /metrics` (`-metrics-path`) serves Prometheus metrics on a listener of its own (`-metrics-port`, default `9090`; `-metrics-address`, default the API's address) that serves nothing else, so the metrics port can be opened to Prometheus without opening the API, and the reverse. `-metrics-port 0` serves them on the API port instead. It exposes the Go runtime and process collectors, the HTTP request metrics (`http_server_requests_total`, `http_server_request_duration_seconds`), gotd's own client metrics, and the application metrics below. Every series also carries `otel_scope_name` (and the empty `otel_scope_version` and `otel_scope_schema_url`); `target_info` holds `service.name` and `service.version`.
 
+A ready-made Grafana dashboard for these metrics is in [`deploy/grafana/`](deploy/grafana/README.md): import the JSON, or apply it as a ConfigMap for Grafana's dashboard sidecar.
+
 Labels never carry a channel, document, job or user ID, a file name or error text: every label value comes from a fixed set, and an unexpected value is reported as `other`. The document, job and storage gauges are read from MySQL and the mount by a background refresher every 30 seconds (5 seconds per read at most); a scrape only reads the last values, so a slow MySQL or mount never holds it. A failed read drops that gauge from the output until it succeeds again, is retried after about 5 seconds, and logs `Metrics refresh failed` once (with its error class) and `Metrics refresh recovered`.
 
 | Metric | Type | Labels | Meaning |
