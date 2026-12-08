@@ -503,3 +503,27 @@ func TestChannelCap(t *testing.T) {
 		t.Errorf("Register() below the cap error = %v", err)
 	}
 }
+
+func TestChannelChangesNotify(t *testing.T) {
+	tg := &fakeTGChannels{}
+	repo := newMemChannels()
+	changes := 0
+	svc, err := NewChannelService(ChannelServiceConfig{Channels: repo, Telegram: tg, Login: fixedLogin{readyStatus()}, Changed: func() { changes++ }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo.rows[1001] = Channel{ID: 1001, Title: "Papers", MimeTypes: []string{"application/pdf"}, Enabled: true}
+	disabled := false
+	if _, err := svc.Update(t.Context(), 1001, &disabled, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Unregister(t.Context(), 1001); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Update(t.Context(), 5, &disabled, nil); err == nil {
+		t.Fatal("Update of an unknown channel succeeded")
+	}
+	if changes != 2 {
+		t.Errorf("Changed called %d times, want 2 (not after a failed update)", changes)
+	}
+}

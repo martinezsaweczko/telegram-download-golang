@@ -231,3 +231,64 @@ func TestAccessHashesRefuseWritesAfterTheLockIsLost(t *testing.T) {
 		t.Errorf("Get = %d %v %v, want the hash stored before the loss", v, ok, err)
 	}
 }
+
+// countingState is an UpdateStateStore that counts writes.
+type countingState struct {
+	service.UpdateStateStore // nil: reads are not called
+	writes                   int
+}
+
+func (c *countingState) SetState(context.Context, int64, service.UpdateState) error {
+	c.writes++
+	return nil
+}
+func (c *countingState) SetPts(context.Context, int64, int) error          { c.writes++; return nil }
+func (c *countingState) SetQts(context.Context, int64, int) error          { c.writes++; return nil }
+func (c *countingState) SetDate(context.Context, int64, int) error         { c.writes++; return nil }
+func (c *countingState) SetSeq(context.Context, int64, int) error          { c.writes++; return nil }
+func (c *countingState) SetDateSeq(context.Context, int64, int, int) error { c.writes++; return nil }
+func (c *countingState) SetChannelPts(context.Context, int64, int64, int) error {
+	c.writes++
+	return nil
+}
+func (c *countingState) SetUserAccessHash(context.Context, int64, int64, int64) error {
+	c.writes++
+	return nil
+}
+func (c *countingState) GetUserAccessHash(context.Context, int64, int64) (int64, bool, error) {
+	return 0, false, nil
+}
+
+func TestUpdateStateRefusesWritesAfterTheLockIsLost(t *testing.T) {
+	store := &countingState{}
+	lost := make(chan struct{})
+	state := fencedUpdateState{UpdateStateStore: store, lost: lost}
+	users := fencedUserHashes{store: store, lost: lost}
+	writes := map[string]func() error{
+		"state":       func() error { return state.SetState(t.Context(), 1, service.UpdateState{Pts: 1}) },
+		"pts":         func() error { return state.SetPts(t.Context(), 1, 2) },
+		"qts":         func() error { return state.SetQts(t.Context(), 1, 2) },
+		"date":        func() error { return state.SetDate(t.Context(), 1, 2) },
+		"seq":         func() error { return state.SetSeq(t.Context(), 1, 2) },
+		"date seq":    func() error { return state.SetDateSeq(t.Context(), 1, 2, 3) },
+		"channel pts": func() error { return state.SetChannelPts(t.Context(), 1, 10, 2) },
+		"user hash":   func() error { return users.SetUserAccessHash(t.Context(), 1, 7, 70) },
+	}
+	for name, write := range writes {
+		if err := write(); err != nil {
+			t.Fatalf("%s before the loss: %v", name, err)
+		}
+	}
+	if store.writes != len(writes) {
+		t.Fatalf("%d writes reached the store, want %d", store.writes, len(writes))
+	}
+	close(lost)
+	for name, write := range writes {
+		if err := write(); !errors.Is(err, service.ErrFenced) {
+			t.Errorf("%s after the loss: error = %v, want ErrFenced", name, err)
+		}
+	}
+	if store.writes != len(writes) {
+		t.Errorf("%d writes reached the store after the loss", store.writes-len(writes))
+	}
+}

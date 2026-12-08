@@ -174,6 +174,13 @@ func (c *fakeClient) History(context.Context, service.HistoryRequest) (service.H
 	return service.HistoryPage{}, errors.New("fake: not implemented")
 }
 
+// WatchUpdates runs until ctx ends; the fake never logs in, so the watch
+// never calls it.
+func (c *fakeClient) WatchUpdates(ctx context.Context, _ int64, _ service.LiveSink, _ func()) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func (c *fakeClient) AuthStatus(context.Context) (service.AuthStatus, error) {
 	return service.AuthStatus{}, nil
 }

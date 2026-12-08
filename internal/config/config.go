@@ -33,6 +33,7 @@ type Config struct {
 	Storage       StorageConfig
 	Download      DownloadConfig
 	Backfill      BackfillConfig
+	Watch         WatchConfig
 	Channels      ChannelsConfig
 
 	// Warnings lists problems that do not stop the service, such as a
@@ -189,6 +190,14 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.IntVar(&cfg.Backfill.MaxJobFailures, "backfill-max-job-failures", DefaultBackfillMaxJobFailures, "Consecutive failures of one backfill job, while connected and not counting flood waits, that end it failed (1-1000)")
 	fs.DurationVar(&cfg.Backfill.Cooldown, "backfill-cooldown", DefaultBackfillCooldown, "Minimum time between a channel's finished (or cancelled, from its start) backfill and the next one (1m-168h)")
 
+	// Live watch
+	fs.BoolVar(&cfg.Watch.Enabled, "watch-enabled", true, "Subscribe to Telegram updates and record new posts of the registered channels")
+	fs.DurationVar(&cfg.Watch.GapCooldown, "watch-gap-cooldown", DefaultWatchGapCooldown, "Minimum time between two backfill jobs a channel's missed updates create (1m-24h)")
+	fs.DurationVar(&cfg.Watch.GapGlobalInterval, "watch-gap-global-interval", DefaultWatchGapGlobalInterval, "Minimum time between two gap backfill jobs of any channels (10s-24h)")
+	fs.IntVar(&cfg.Watch.GapMaxMessages, "watch-gap-max-messages", DefaultWatchGapMaxMessages, "Messages one gap backfill covers at most; the older rest of a larger gap stays pending for later jobs (1-100000)")
+	fs.DurationVar(&cfg.Watch.ChannelCacheTTL, "watch-channel-cache-ttl", DefaultWatchChannelCacheTTL, "How long the live watch reuses the registered channels (1s-10m)")
+	fs.IntVar(&cfg.Watch.ChannelDocsPerHour, "watch-channel-docs-per-hour", DefaultWatchChannelDocsPerHour, "Live documents queued per channel and hour at most; more are ignored and counted (1-10000)")
+
 	// Channels
 	fs.DurationVar(&cfg.Channels.DialogsCacheTTL, "dialogs-cache-ttl", DefaultDialogsCacheTTL, "How long a Telegram dialog listing is reused (1s-1h)")
 	fs.IntVar(&cfg.Channels.ResolvesPerHour, "channel-resolves-per-hour", DefaultChannelResolvesPerHour, "Channel lookups (registrations) allowed in any rolling hour (1-200)")
@@ -262,6 +271,9 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 		errs = append(errs, err)
 	}
 	if err := cfg.Channels.validate(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := cfg.Watch.validate(); err != nil {
 		errs = append(errs, err)
 	}
 	warnings, err := cfg.MySQL.resolve()

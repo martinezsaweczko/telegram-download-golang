@@ -8,7 +8,7 @@ Instructions for AI coding agents working in this repository. This file is the s
 
 - Module: `github.com/martinezsaweczko/telegram-download-golang`
 - Base: [go-api-template](https://github.com/martinezsaweczko/go-api-template) at `ba505a7`. Follow its patterns; deviate only where this file says so.
-- Status: MySQL foundation, Telegram login API, file storage, the download worker, channels, backfill jobs and the documents list done. Live watch and metrics not built yet. Items marked _(planned)_ do not exist. Remove the mark in the change that adds them.
+- Status: MySQL foundation, Telegram login API, file storage, the download worker, channels, backfill jobs, the documents list and the live watch done. Metrics and deployment not built yet. Items marked _(planned)_ do not exist. Remove the mark in the change that adds them.
 
 ## Decisions
 
@@ -34,7 +34,7 @@ internal/app/                    App lifecycle; handlers.go builds handlers and 
 internal/config/                 flags + APP_* env vars, defaults and validation
 internal/model/                  request/response types (also used by swagger)
 internal/observability/          OTel SDK setup, slog trace handler
-internal/service/                business logic: JWTService, login state machine, retention, channels, jobs, documents catalog; watcher (planned)
+internal/service/                business logic: JWTService, login state machine, retention, channels, jobs, documents catalog, live watcher and gap queue
 internal/repository/mysql/       MySQL: DSN hardening, goose migrations, session store, update state, GET_LOCK lock
 internal/secretbox/              AES-256-GCM with a version byte and associated data (session encryption)
 internal/repository/filestore/   CephFS file storage adapter: os.Root, marker with root ID, atomic writes, statfs
@@ -122,6 +122,10 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 
 - Use `updates.Manager` with `StopOnApplyError`. Updates can be redelivered, so handlers must be idempotent.
 - A handler only records work in MySQL; it never downloads. `OnChannelGap` records the latest messages it receives and enqueues a backfill of the missing range.
+- Only gaps Telegram reports (`OnChannelGap`) create gap jobs. A jump in message IDs is not a gap: deleted and service messages leave holes. A gap is first stored as the channel's pending range (`channels.pending_gap_*`, merged), then drained newest-first in jobs of at most 5000 messages (`jobs.origin = 'gap'`), limited by a 10-minute per-channel cooldown, a 1-minute global interval and any active job. A gap is never dropped silently.
+- The manager runs only while authorized and stops on `auth_lost` and lock loss. After an apply error it is restarted with backoff and the update is redelivered (pts is stored only after the handler succeeds).
+- An update whose channel entity is missing or `min` has unknown protection: it is queued, and the download worker's refetch decides. A `min` channel in the refetch is an error, never a download.
+- Live documents are capped per channel (200 per hour); extra ones are counted, not queued. gotd logs go through an allowlist logger: never log gotd `Any` fields, titles or message text.
 - A live post and a backfill of the same message must resolve to a single download.
 
 ### Downloads

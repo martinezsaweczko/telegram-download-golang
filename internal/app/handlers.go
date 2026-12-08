@@ -75,6 +75,11 @@ func (app *App) initHandlers() error {
 		app.handlers.documentsHandler = (&handlers.DocumentsHandlerConfig{
 			Log: app.log, Documents: c.Documents, BasePath: app.basePath,
 		}).NewDocumentsHandler()
+		if c.WatchStatus != nil {
+			app.handlers.watchHandler = (&handlers.WatchHandlerConfig{
+				Log: app.log, Watch: c.WatchStatus, BasePath: app.basePath,
+			}).NewWatchHandler()
+		}
 	}
 
 	// With authentication disabled there are no keys, no JWT service and no
@@ -187,6 +192,9 @@ func (app *App) registerRoutes() error {
 		app.handlers.channelsHandler.RegisterRoutes(app.server, authorizationMiddleware)
 		app.handlers.jobsHandler.RegisterRoutes(app.server, authorizationMiddleware)
 		app.handlers.documentsHandler.RegisterRoutes(app.server, authorizationMiddleware)
+	}
+	if app.handlers.watchHandler != nil {
+		app.handlers.watchHandler.RegisterRoutes(app.server, authorizationMiddleware)
 	}
 
 	app.handlers.swaggerHandler.RegisterRoutes(app.server, httpSwagger.WrapHandler)

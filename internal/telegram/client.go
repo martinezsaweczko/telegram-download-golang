@@ -13,6 +13,8 @@ import (
 	"github.com/gotd/contrib/middleware/ratelimit"
 	"github.com/gotd/td/session"
 	td "github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/updates"
+	"github.com/gotd/td/tg"
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/time/rate"
 
@@ -67,8 +69,11 @@ type Config struct {
 	// DefaultDownloadThreads.
 	DownloadThreads int
 	// AccessHashes stores the channel access hashes the client sees; the
-	// channel operations fail without it.
+	// channel operations and the update stream fail without it.
 	AccessHashes service.ChannelAccessHashStore
+	// Updates, when set, subscribes to the account's updates for
+	// WatchUpdates; nil runs without updates.
+	Updates *UpdatesConfig
 
 	// options lets tests point the client at an in-process server.
 	options func(*td.Options)
@@ -80,6 +85,7 @@ type Client struct {
 	*authOps
 	*fileOps
 	*channelOps
+	*updateOps
 
 	client *td.Client
 	waiter *floodwait.Waiter
@@ -98,6 +104,7 @@ var (
 	_ service.TelegramConnection = (*Client)(nil)
 	_ service.TelegramFiles      = (*Client)(nil)
 	_ service.TelegramChannels   = (*Client)(nil)
+	_ service.TelegramUpdates    = (*Client)(nil)
 )
 
 // New builds a client. It does not connect: call Start.
@@ -109,6 +116,8 @@ func New(cfg Config) (*Client, error) {
 		return nil, errors.New("telegram client: phone number is required")
 	case cfg.Session == nil:
 		return nil, errors.New("telegram client: session store is required")
+	case cfg.Updates != nil && (cfg.Updates.State == nil || cfg.Updates.UserAccessHashes == nil || cfg.AccessHashes == nil):
+		return nil, errors.New("telegram client: updates need state, user and channel access hash stores")
 	case cfg.DownloadThreads < 0 || cfg.DownloadThreads > MaxDownloadThreads:
 		return nil, fmt.Errorf("telegram client: download threads must be between 1 and %d", MaxDownloadThreads)
 	}
@@ -132,10 +141,15 @@ func New(cfg Config) (*Client, error) {
 		log.WarnContext(ctx, "Telegram flood wait", "method", w.Name, "wait", w.Duration, "per_method", w.PerType)
 	})
 
+	// The client passes updates to the hub, which forwards them to the
+	// update manager WatchUpdates runs; the manager calls Telegram through
+	// the client, so it gets its API once the client exists.
+	ups := newUpdateOps(cfg.Updates, cfg.AccessHashes, log)
 	opts := td.Options{
 		SessionStorage: sessionStorage{store: cfg.Session},
-		// The update manager and its stores arrive with the watcher.
-		NoUpdates: true,
+		// Without updates the client does not subscribe to them.
+		UpdateHandler: ups.handler(),
+		NoUpdates:     ups.handler() == nil,
 		// Every request, file requests included, honours flood waits.
 		Middlewares: []td.Middleware{waiter},
 		Device: td.DeviceConfig{
@@ -174,11 +188,14 @@ func New(cfg Config) (*Client, error) {
 	// File requests go through FileDC, whose invokers gotd wraps with
 	// Options.Middlewares (the Waiter) but never with the rate limiter.
 	meta := ratelimit.New(rate.Every(metadataEvery), metadataBurst).Handle(client)
+	// The update manager's difference requests are metadata requests.
+	ups.api = func() updates.API { return tg.NewClient(meta) }
 	return &Client{
 		authOps: newAuthOps(client, meta, cfg.APIID, cfg.APIHash, cfg.Phone, state),
 		fileOps: newFileOps(meta, client.FileDC, cfg.DownloadThreads),
 		// Channel listing, resolution and history are metadata requests.
 		channelOps: newChannelOps(meta, cfg.AccessHashes),
+		updateOps:  ups,
 		client:     client,
 		waiter:     waiter,
 		state:      state,

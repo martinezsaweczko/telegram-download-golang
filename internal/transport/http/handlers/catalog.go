@@ -186,7 +186,7 @@ func toChannel(ch service.Channel) model.Channel {
 
 func toJob(j service.Job) model.Job {
 	return model.Job{
-		ID: j.ID, Kind: j.Kind, ChannelID: j.ChannelID, Status: string(j.Status),
+		ID: j.ID, Kind: j.Kind, Origin: string(j.Origin), ChannelID: j.ChannelID, Status: string(j.Status),
 		FromMessageID: optionalID(j.FromMessageID), ToMessageID: optionalID(j.ToMessageID), CursorMessageID: optionalID(j.CursorMessageID),
 		MessagesScanned: j.MessagesScanned, DocumentsQueued: j.DocumentsQueued, DocumentsSkipped: j.DocumentsSkipped,
 		LastError: j.LastError, CreatedAt: j.CreatedAt.UTC(), UpdatedAt: j.UpdatedAt.UTC(),

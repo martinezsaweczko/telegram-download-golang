@@ -197,10 +197,23 @@ func (s JobStatus) Valid() bool {
 // JobKindBackfill is the only job kind.
 const JobKindBackfill = "backfill"
 
+// JobOrigin says who created a job.
+type JobOrigin string
+
+// Job origins.
+const (
+	// JobOriginManual is a job created through the API.
+	JobOriginManual JobOrigin = "manual"
+	// JobOriginGap is a job the live watch created to recover missed
+	// updates.
+	JobOriginGap JobOrigin = "gap"
+)
+
 // Job is a backfill job.
 type Job struct {
 	ID        int64
 	Kind      string
+	Origin    JobOrigin
 	ChannelID int64
 	Status    JobStatus
 	// FromMessageID and ToMessageID bound the walk (inclusive); zero for
@@ -269,9 +282,10 @@ type JobRepository interface {
 	// its next page boundary. It returns ErrJobNotFound, or
 	// ErrJobStateConflict when the job already ended.
 	CancelJob(ctx context.Context, id int64) (Job, error)
-	// LastBackfillActivity returns when the channel's backfills last read
-	// its history: the latest finished_at of a done job or started_at of a
-	// cancelled job that had started. Zero when there is none.
+	// LastBackfillActivity returns when the channel's manual backfills
+	// last read its history: the latest finished_at of a done job or
+	// started_at of a cancelled job that had started. Gap jobs do not
+	// count. Zero when there is none.
 	LastBackfillActivity(ctx context.Context, channelID int64) (time.Time, error)
 }
 

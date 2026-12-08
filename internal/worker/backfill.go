@@ -46,6 +46,10 @@ type BackfillConfig struct {
 	Login        LoginStatus
 	// Downloads is woken after a page queued documents; nil wakes nothing.
 	Downloads Waker
+	// JobFinished, when set, is called after a job ended (done, failed or
+	// cancelled) with its channel, so the channel's pending gap can be
+	// queued. It is not called once the lock is lost.
+	JobFinished func(ctx context.Context, channelID int64)
 	// Fence is closed when the instance lock is lost: from then on the
 	// runner writes nothing.
 	Fence <-chan struct{}
@@ -91,6 +95,7 @@ type Backfill struct {
 	hashes    service.ChannelAccessHashes
 	login     LoginStatus
 	downloads Waker
+	finished  func(ctx context.Context, channelID int64)
 	fence     <-chan struct{}
 	pageSize  int
 	pageDelay time.Duration
@@ -150,8 +155,11 @@ func NewBackfill(cfg BackfillConfig) (*Backfill, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
+	if cfg.JobFinished == nil {
+		cfg.JobFinished = func(context.Context, int64) {}
+	}
 	return &Backfill{
-		jobs: cfg.Jobs, tg: cfg.Telegram, hashes: cfg.AccessHashes, login: cfg.Login, downloads: cfg.Downloads,
+		jobs: cfg.Jobs, tg: cfg.Telegram, hashes: cfg.AccessHashes, login: cfg.Login, downloads: cfg.Downloads, finished: cfg.JobFinished,
 		fence: cfg.Fence, pageSize: cfg.PageSize, pageDelay: cfg.PageDelay, idlePoll: cfg.IdlePoll, retry: cfg.RetryPause,
 		breaker:        breaker{n: cfg.BreakerFailures, base: cfg.BreakerBase, max: cfg.BreakerMax},
 		maxJobFailures: cfg.MaxJobFailures, jobFailures: map[int64]int{},
@@ -305,6 +313,7 @@ func (b *Backfill) runJob(ctx context.Context, userID int64, job service.Claimed
 		switch {
 		case errors.Is(err, service.ErrJobStateConflict):
 			log.InfoContext(ctx, "Backfill job cancelled; stopped at a page boundary")
+			b.jobEnded(ctx, job)
 			return
 		case errors.Is(err, service.ErrFenced):
 			log.WarnContext(ctx, "Instance lock lost; leaving the backfill job for the instance that holds it")
@@ -454,11 +463,23 @@ func (b *Backfill) finish(ctx context.Context, job service.ClaimedJob, status se
 	switch {
 	case err == nil:
 		log.InfoContext(bctx, "Backfill job finished", "status", status, "error_class", class)
+		b.jobEnded(bctx, job)
 	case errors.Is(err, service.ErrJobStateConflict):
 		log.InfoContext(bctx, "Backfill job cancelled before it finished")
+		b.jobEnded(bctx, job)
 	default:
 		b.writeFailed(bctx, err, log)
 	}
+}
+
+// jobEnded reports an ended job's channel, unless the lock is lost.
+func (b *Backfill) jobEnded(ctx context.Context, job service.ClaimedJob) {
+	if b.fenced() {
+		return
+	}
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
+	defer cancel()
+	b.finished(bctx, job.ChannelID)
 }
 
 func (b *Backfill) requeue(ctx context.Context, job service.ClaimedJob, reason string, log *slog.Logger) {

@@ -2,7 +2,7 @@
 
 A Go service that downloads PDFs and other files from Telegram channels, signed in as the owner's regular Telegram account. REST calls start download jobs, and subscribed channels are watched for new posts.
 
-> **Status:** Telegram login, the client lifecycle, file storage, the download worker, retention, channel registration and backfill jobs work; the live watcher is being built, so new posts are fetched only by a backfill. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
+> **Status:** Telegram login, the client lifecycle, file storage, the download worker, retention, channel registration, backfill jobs and the live watch of new posts work. See [`AGENTS.md`](AGENTS.md) for the design decisions and rules.
 
 [![CI](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml)
@@ -16,10 +16,7 @@ A Go service that downloads PDFs and other files from Telegram channels, signed 
 - A download worker takes queued documents one at a time, refetches each message so no stored file reference is used, skips content-protected channels and messages, and downloads with hash verification into the storage mount. Files appear atomically; failures retry with backoff.
 - Size-based retention: above a usage threshold the oldest downloads are deleted. See [Storage and retention](#storage-and-retention).
 - Channel registration with a per-channel MIME filter (PDF by default), and backfill jobs that walk a channel's history slowly, one page at a time, queueing matching documents once each. See [First download](#first-download).
-
-## Planned
-
-- Live downloads of new posts in registered channels.
+- A live watch of Telegram updates queues new posts of registered channels as they arrive, and backfills what it missed. See [Live watch](#live-watch).
 
 Built on [`gotd/td`](https://github.com/gotd/td) (pure Go, no cgo) and MySQL 8.4. It runs as a **single replica**: Telegram invalidates a session that is used from two processes at once.
 
@@ -89,6 +86,26 @@ curl -s -H "$AUTH" "localhost:8080/api/v1/documents?channel_id=1234567890&status
 The backfill walks the history from the newest message down, 100 messages per request with a pause of `-backfill-page-delay` between requests, and records each document that matches the channel's MIME types; the download worker then fetches them one at a time. Pass `{"from_message_id":1,"to_message_id":5000}` to walk only that range. Progress is checkpointed after every page, so a restart resumes where it stopped, and a document found twice (by two jobs, or a retried page) is queued once. A channel has at most one active job: a second request answers `409` with the active `job_id`. Documents in a channel or message that forbids forwarding are recorded as `skipped` (`noforwards_channel` / `noforwards_message`) and never downloaded; registering such a channel answers with `protected: true` and a warning. A flood wait pauses the runner and requeues the job, and the runner sends nothing while the client is honouring one; a channel the account can no longer read ends the job `failed`, as do `-backfill-max-job-failures` failures in a row. A stale channel access hash is refreshed once from the dialogs. If a later page or job finds a queued or failed document protected, it becomes `skipped`; the download worker also checks both protection flags again on every attempt.
 
 Because the API is often run without authentication, the service caps the Telegram traffic it causes on its own: dialog listings are cached (`-dialogs-cache-ttl`), channel lookups are limited per hour (`-channel-resolves-per-hour`), a channel is backfilled at most once per `-backfill-cooldown`, and at most `-max-channels` channels are enabled.
+
+### Live watch
+
+While the account is logged in, the service follows Telegram's update stream (gotd's `updates.Manager`) and queues every new or edited post of a registered, enabled channel whose document matches the channel's MIME types. Nothing is downloaded from the update handler: it only records the document in MySQL, where the unique key on (channel, message, document) makes a redelivered update, an edit or a post a backfill already found resolve to one download. The same protection rules apply: a channel or message that forbids forwarding records the document as `skipped`; when the update carries no channel information, the document is queued and the download worker decides, as it re-checks both flags on every attempt. The watch starts after a login, stops when the session is revoked (`failed(auth_lost)`) and stops at once, writing nothing, when the instance lock is lost. Channel changes through the API apply at once; other changes within `-watch-channel-cache-ttl`. A channel queues at most `-watch-channel-docs-per-hour` live documents per hour; more are not queued, counted as `over_cap` and logged with the channel ID, so a flood of posts cannot fill the queue. Backfill the channel later to get them.
+
+The update state (pts, qts, date, seq and each channel's pts) is stored in MySQL after every applied update. If recording an update fails, the manager stops before storing its state and restarts with backoff, so the update is delivered again.
+
+**Missed posts.** Telegram resends what the account missed when it asks for the difference since the stored state: at a restart, after a disconnection, and when the stream reports a gap. Posts missed while the service was down are therefore recovered at the next start, as long as Telegram still has them. When a channel's difference is too long, Telegram sends only its latest messages: the service stores the range between the last message it knows in that channel and them as the channel's **pending gap** in MySQL, merged with any range already pending, then records the latest messages. If storing fails, it is retried three times over a few seconds; a gap still failing is logged at error level with its extent for a manual backfill. Pending gaps become **gap** backfill jobs (`"origin":"gap"` in `/jobs`):
+
+- one per channel per `-watch-gap-cooldown`, and one across all channels per `-watch-gap-global-interval`; gap jobs do not count toward `-backfill-cooldown`;
+- never beside the channel's active job: the gap waits until that job ends;
+- each covers the newest `-watch-gap-max-messages` messages of the range; the older rest stays pending, so a large gap drains in chunks;
+- whatever cannot be queued at once stays pending and is queued when a job of the channel ends or at the next sweep (every minute), and the pending range is cleared in the transaction that creates the job, so a gap is never lost and never queued twice;
+- are not created for a channel the service never recorded anything from: a first full backfill is a manual decision.
+
+A new post further ahead than the last one seen is not a gap: deleted and service messages leave holes too, and the update manager fetches what the stream missed on its own.
+
+On the very first start, with no stored state, the watch begins at the current state: older posts need a manual backfill. Set `-watch-enabled=false` to run without updates.
+
+`GET /api/v1/watch/status` reports whether the update manager is running (from the moment it has loaded its state), when the latest update arrived, and the documents recorded, skipped, ignored, duplicated and over the cap, and the gaps reported, queued as jobs, dropped (unknown extent) and split by the cap since the process started.
 
 ### Running without authentication
 
@@ -179,6 +196,12 @@ Precedence is **flag > environment variable > default**. Run `./build/main -h` t
 | `-backfill-breaker-failures` | `APP_BACKFILL_BREAKER_FAILURES` | `5` | Consecutive failed history requests, not counting flood waits, that pause the backfill runner: 1 minute, doubling up to 30 (1 to 1000) |
 | `-backfill-max-job-failures` | `APP_BACKFILL_MAX_JOB_FAILURES` | `10` | Consecutive failures of one backfill job, while connected and not counting flood waits, that end it `failed` with its error class (1 to 1000) |
 | `-backfill-cooldown` | `APP_BACKFILL_COOLDOWN` | `1h0m0s` | Minimum time from a channel's last `done` backfill (its end), or cancelled backfill (its start), to the next one; earlier requests get `429` (1m to 168h) |
+| `-watch-enabled` | `APP_WATCH_ENABLED` | `true` | Follow Telegram updates and queue new posts of the registered channels. See [Live watch](#live-watch) |
+| `-watch-gap-cooldown` | `APP_WATCH_GAP_COOLDOWN` | `10m0s` | Minimum time between two gap backfill jobs of a channel; a later gap stays pending (1m to 24h) |
+| `-watch-gap-global-interval` | `APP_WATCH_GAP_GLOBAL_INTERVAL` | `1m0s` | Minimum time between two gap backfill jobs of any channels; others stay pending (10s to 24h) |
+| `-watch-gap-max-messages` | `APP_WATCH_GAP_MAX_MESSAGES` | `5000` | Messages one gap job covers at most; the older rest of a larger gap stays pending for later jobs (1 to 100000) |
+| `-watch-channel-cache-ttl` | `APP_WATCH_CHANNEL_CACHE_TTL` | `30s` | How long the watch reuses the registered channels; API changes apply at once (1s to 10m) |
+| `-watch-channel-docs-per-hour` | `APP_WATCH_CHANNEL_DOCS_PER_HOUR` | `200` | Live documents queued per channel and hour at most; more are ignored and counted (1 to 10000) |
 | `-dialogs-cache-ttl` | `APP_DIALOGS_CACHE_TTL` | `1m0s` | How long `GET /telegram/dialogs` reuses a listing; concurrent calls share one request (1s to 1h) |
 | `-channel-resolves-per-hour` | `APP_CHANNEL_RESOLVES_PER_HOUR` | `20` | Channel lookups (registrations, successful or not) allowed in any rolling hour; more get `429` (1 to 200) |
 | `-max-channels` | `APP_MAX_CHANNELS` | `100` | Maximum enabled channels; registering or enabling one more gets `409` (1 to 10000) |
@@ -230,11 +253,12 @@ On startup the service checks the root ID, returns interrupted downloads to the 
 | PATCH | `/api/v1/channels/{id}` | Bearer JWT¹ | Body `{"enabled":false,"mime_types":[...]}`; an absent field is kept, `[]` restores PDF. Disabling cancels the channel's active job |
 | DELETE | `/api/v1/channels/{id}` | Bearer JWT¹ | Unregister: disables the channel and cancels its active job; its documents stay. `204` |
 | POST | `/api/v1/channels/{id}/backfill` | Bearer JWT¹ | Optional body `{"from_message_id":1,"to_message_id":5000}` (1 to 2147483647). `202` with the job; `409` with `job_id` when one is active, or when the channel is disabled; `429` within `-backfill-cooldown` |
-| GET | `/api/v1/jobs` | Bearer JWT¹ | Jobs, newest first. Query `channel_id`, `status`, `limit` (default 50, at most 200), `cursor` (the previous `next_cursor`) |
+| GET | `/api/v1/jobs` | Bearer JWT¹ | Jobs, newest first, each with its `origin` (`manual` or `gap`). Query `channel_id`, `status`, `limit` (default 50, at most 200), `cursor` (the previous `next_cursor`) |
 | GET | `/api/v1/jobs/{id}` | Bearer JWT¹ | One job with its cursor and counters |
 | POST | `/api/v1/jobs/{id}/cancel` | Bearer JWT¹ | Cancel a queued or running job; a running one stops at the next page. `409` when it already ended |
 | GET | `/api/v1/documents` | Bearer JWT¹ | Documents, newest first. Query `channel_id`, `status`, `limit`, `cursor` as for jobs |
 | GET | `/api/v1/documents/{id}` | Bearer JWT¹ | One document with its status, skip reason, stored path and SHA-256 |
+| GET | `/api/v1/watch/status` | Bearer JWT¹ | Live watch: enabled, running, last update time, and counts of documents (recorded, skipped, ignored, duplicated, over the cap) and gaps (reported, jobs, dropped, truncated) since the start |
 | POST | `/api/v1/token` | none | **Development only**, exists only with `-jwt-dev-token-endpoint` |
 | GET | `/metrics` | none | Prometheus metrics (path set by `-metrics-path`) |
 | GET | `/swagger/` | none | Swagger UI (`/swagger/index.html`) |

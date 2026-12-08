@@ -848,3 +848,23 @@ func TestStepRechecksProtectionOnEveryAttempt(t *testing.T) {
 		})
 	}
 }
+
+// The live watch queues a document when the update did not show the
+// channel's protection (missing or min channel entity). The worker's
+// refetch reads both flags before any download, so a protected channel or
+// message still ends skipped with nothing stored.
+func TestStepSkipsALiveDocumentOfUnknownProtection(t *testing.T) {
+	for _, v := range []service.RemoteVerdict{service.VerdictNoforwardsChannel, service.VerdictNoforwardsMessage} {
+		t.Run(string(v), func(t *testing.T) {
+			h := newHarness(t, 90)
+			h.queue(1)
+			h.tg.reply(1, verdict(v))
+			h.step(t)
+			r := h.docs.get(1)
+			mustStatus(t, r, "skipped")
+			if r.skipReason != service.SkipReason(v) || len(h.files.files) != 0 || len(h.tg.refs) != 1 {
+				t.Errorf("skip reason %s, %d files, %d fetches; want %s, none, 1", r.skipReason, len(h.files.files), len(h.tg.refs), v)
+			}
+		})
+	}
+}

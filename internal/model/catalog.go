@@ -80,8 +80,11 @@ type BackfillRequest struct {
 
 // Job is a backfill job.
 type Job struct {
-	ID        int64  `json:"id" example:"7"`
-	Kind      string `json:"kind" enums:"backfill"`
+	ID   int64  `json:"id" example:"7"`
+	Kind string `json:"kind" enums:"backfill"`
+	// Origin is manual for a job created through the API, gap for one the
+	// live watch created to recover missed messages.
+	Origin    string `json:"origin" enums:"manual,gap"`
 	ChannelID int64  `json:"channel_id" example:"1234567890"`
 	Status    string `json:"status" enums:"queued,running,done,failed,cancelled"`
 	// FromMessageID and ToMessageID are the bounds; absent for the oldest

@@ -123,6 +123,9 @@ func (f *fileOps) fetch(ctx context.Context, ref service.DocumentRef) (service.R
 	case channel == nil:
 		// Without the channel its protection cannot be checked.
 		return "", nil, errors.New("fetching a message: the response does not include the channel")
+	case channel.Min:
+		// A min channel's flags, noforwards included, are not reliable.
+		return "", nil, errors.New("fetching a message: the response includes only a min channel")
 	case channel.Noforwards:
 		return service.VerdictNoforwardsChannel, nil, nil
 	case msg != nil && msg.Noforwards:

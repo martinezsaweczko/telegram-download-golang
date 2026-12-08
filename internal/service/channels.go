@@ -112,6 +112,9 @@ type ChannelServiceConfig struct {
 	ResolvesPerHour int
 	// MaxChannels caps the enabled channels; zero means DefaultMaxChannels.
 	MaxChannels int
+	// Changed, when set, is called after a channel was registered or
+	// changed, so caches of the registered channels refresh.
+	Changed func()
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -126,6 +129,7 @@ type ChannelService struct {
 	dialogsTTL  time.Duration
 	resolveCap  int
 	maxChannels int
+	changed     func()
 	now         func() time.Time
 
 	mu       sync.Mutex
@@ -165,9 +169,13 @@ func NewChannelService(cfg ChannelServiceConfig) (*ChannelService, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.Changed == nil {
+		cfg.Changed = func() {}
+	}
 	return &ChannelService{
 		channels: cfg.Channels, tg: cfg.Telegram, login: cfg.Login,
-		dialogsTTL: cfg.DialogsCacheTTL, resolveCap: cfg.ResolvesPerHour, maxChannels: cfg.MaxChannels, now: cfg.Now,
+		dialogsTTL: cfg.DialogsCacheTTL, resolveCap: cfg.ResolvesPerHour, maxChannels: cfg.MaxChannels,
+		changed: cfg.Changed, now: cfg.Now,
 	}, nil
 }
 
@@ -312,6 +320,7 @@ func (s *ChannelService) Register(ctx context.Context, ref string, mimeTypes []s
 	if err := s.channels.CreateChannel(ctx, row); err != nil {
 		return RegisteredChannel{}, fmt.Errorf("registering channel %d: %w", ch.ID, err)
 	}
+	s.changed()
 	stored, err := s.channels.GetChannel(ctx, ch.ID)
 	if err != nil {
 		return RegisteredChannel{}, fmt.Errorf("reading channel %d: %w", ch.ID, err)
@@ -375,13 +384,21 @@ func (s *ChannelService) Update(ctx context.Context, id int64, enabled *bool, mi
 			}
 		}
 	}
-	return s.channels.UpdateChannel(ctx, id, u)
+	ch, err := s.channels.UpdateChannel(ctx, id, u)
+	if err != nil {
+		return Channel{}, err
+	}
+	s.changed()
+	return ch, nil
 }
 
 // Unregister disables a channel and cancels its active backfill. Its rows
 // stay: documents and jobs reference them.
 func (s *ChannelService) Unregister(ctx context.Context, id int64) error {
 	disabled := false
-	_, err := s.channels.UpdateChannel(ctx, id, ChannelUpdate{Enabled: &disabled})
-	return err
+	if _, err := s.channels.UpdateChannel(ctx, id, ChannelUpdate{Enabled: &disabled}); err != nil {
+		return err
+	}
+	s.changed()
+	return nil
 }

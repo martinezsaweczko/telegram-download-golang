@@ -245,6 +245,16 @@ func TestFetchDocumentErrors(t *testing.T) {
 			Messages: []tg.MessageClass{docMessage(testDocument(10, "r"), false)},
 			Chats:    []tg.ChatClass{&tg.ChannelForbidden{ID: testChannelID, Title: "x"}},
 		}), check: func(err error) bool { return errors.Is(err, service.ErrChannelNotReadable) }},
+		// A min channel carries no reliable noforwards flag: never
+		// downloadable, even when the flag reads false.
+		{name: "min channel", reply: result(&tg.MessagesChannelMessages{
+			Messages: []tg.MessageClass{docMessage(testDocument(10, "r"), false)},
+			Chats: []tg.ChatClass{func() *tg.Channel {
+				c := &tg.Channel{ID: testChannelID, Title: "x", Min: true, Noforwards: false, Photo: &tg.ChatPhotoEmpty{}}
+				c.SetAccessHash(testAccessHash)
+				return c
+			}()},
+		}), check: func(err error) bool { return err != nil }},
 		{name: "channel missing", reply: result(&tg.MessagesChannelMessages{
 			Messages: []tg.MessageClass{docMessage(testDocument(10, "r"), false)},
 		}), check: func(err error) bool { return err != nil }},

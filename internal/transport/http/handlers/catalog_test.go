@@ -38,7 +38,7 @@ func (f *fakeCatalog) channel(id int64) service.Channel {
 }
 
 func (f *fakeCatalog) job(id int64) service.Job {
-	return service.Job{ID: id, Kind: "backfill", ChannelID: 1001, Status: service.JobQueued, ToMessageID: 500, CreatedAt: testTime, UpdatedAt: testTime}
+	return service.Job{ID: id, Kind: "backfill", Origin: service.JobOriginManual, ChannelID: 1001, Status: service.JobQueued, ToMessageID: 500, CreatedAt: testTime, UpdatedAt: testTime}
 }
 
 func (f *fakeCatalog) ListDialogs(context.Context) (service.DialogList, error) {
@@ -190,7 +190,7 @@ func TestCatalogRoutes(t *testing.T) {
 		{name: "backfill without body", method: "POST", path: "/channels/1001/backfill", wantStatus: 202,
 			check: func(t *testing.T, f *fakeCatalog, body []byte) {
 				var j model.Job
-				if err := json.Unmarshal(body, &j); err != nil || j.ID != 9 || j.Status != "queued" || j.ToMessageID == nil || *j.ToMessageID != 500 || j.FromMessageID != nil || j.StartedAt != nil {
+				if err := json.Unmarshal(body, &j); err != nil || j.ID != 9 || j.Status != "queued" || j.Origin != "manual" || j.ToMessageID == nil || *j.ToMessageID != 500 || j.FromMessageID != nil || j.StartedAt != nil {
 					t.Errorf("body = %s", body)
 				}
 				if f.id != 1001 || f.from != nil || f.to != nil {

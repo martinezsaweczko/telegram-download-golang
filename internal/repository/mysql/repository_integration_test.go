@@ -26,15 +26,15 @@ func TestMigrateTwiceIsNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Migrate() error = %v", err)
 	}
-	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}; !reflect.DeepEqual(first.Applied, want) || first.Version != 19 {
-		t.Errorf("first Migrate() = %+v, want applied %v at version 19", first, want)
+	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}; !reflect.DeepEqual(first.Applied, want) || first.Version != 25 {
+		t.Errorf("first Migrate() = %+v, want applied %v at version 25", first, want)
 	}
 	second, err := Migrate(t.Context(), db)
 	if err != nil {
 		t.Fatalf("second Migrate() error = %v", err)
 	}
-	if len(second.Applied) != 0 || second.Version != 19 {
-		t.Errorf("second Migrate() = %+v, want nothing applied at version 19", second)
+	if len(second.Applied) != 0 || second.Version != 25 {
+		t.Errorf("second Migrate() = %+v, want nothing applied at version 25", second)
 	}
 
 	// Every table is InnoDB with a utf8mb4 collation.
@@ -83,7 +83,7 @@ func TestFailedMigrationKeepsEarlierOnesRecorded(t *testing.T) {
 		}
 		broken[e.Name()] = &fstest.MapFile{Data: b}
 	}
-	broken["00020_broken.sql"] = &fstest.MapFile{Data: []byte(
+	broken["00026_broken.sql"] = &fstest.MapFile{Data: []byte(
 		"-- +goose NO TRANSACTION\n-- +goose Up\nCREATE TABLE broken (id BIGINT NOT NULL, PRIMARY KEY (missing_column)) ENGINE = InnoDB;\n")}
 
 	if _, err := migrate(t.Context(), db, broken); err == nil {
@@ -105,7 +105,7 @@ func TestFailedMigrationKeepsEarlierOnesRecorded(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatalf("rows: %v", err)
 	}
-	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}; !reflect.DeepEqual(applied, want) {
+	if want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}; !reflect.DeepEqual(applied, want) {
 		t.Errorf("recorded versions = %v, want %v", applied, want)
 	}
 	var tables int
@@ -118,8 +118,8 @@ func TestFailedMigrationKeepsEarlierOnesRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate() after the failure error = %v", err)
 	}
-	if len(report.Applied) != 0 || report.Version != 19 {
-		t.Errorf("Migrate() after the failure = %+v, want nothing applied at version 19", report)
+	if len(report.Applied) != 0 || report.Version != 25 {
+		t.Errorf("Migrate() after the failure = %+v, want nothing applied at version 25", report)
 	}
 }
 

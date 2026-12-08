@@ -9,6 +9,7 @@ import (
 
 	"github.com/martinezsaweczko/telegram-download-golang/internal/app"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/worker"
 )
 
 // events records the order of lifecycle steps across fakes.
@@ -60,6 +61,8 @@ type fakeClient struct {
 	// authHook runs inside AuthStatus, for tests that act while the login
 	// service starts.
 	authHook func(ctx context.Context)
+	// watching receives the user ID of each WatchUpdates run.
+	watching chan int64
 
 	done             chan struct{}
 	doneOnce         sync.Once
@@ -144,6 +147,18 @@ func (c *fakeClient) History(context.Context, service.HistoryRequest) (service.H
 	return service.HistoryPage{}, errors.New("fake: not implemented")
 }
 
+// WatchUpdates runs until ctx ends, recording its start and stop.
+func (c *fakeClient) WatchUpdates(ctx context.Context, userID int64, _ service.LiveSink, started func()) error {
+	c.ev.add("updates.run")
+	if started != nil {
+		started()
+	}
+	c.watching <- userID
+	<-ctx.Done()
+	c.ev.add("updates.stop")
+	return ctx.Err()
+}
+
 func (c *fakeClient) AuthStatus(ctx context.Context) (service.AuthStatus, error) {
 	c.ev.add("telegram.auth_status")
 	if c.authHook != nil {
@@ -174,7 +189,7 @@ func newFakeTelegram() *fakeTelegram {
 	return &fakeTelegram{
 		ev:     ev,
 		lock:   &fakeLock{ev: ev, lost: make(chan struct{})},
-		client: &fakeClient{ev: ev, done: make(chan struct{})},
+		client: &fakeClient{ev: ev, done: make(chan struct{}), watching: make(chan int64, 10)},
 	}
 }
 
@@ -228,6 +243,44 @@ func (b *fakeBackfill) Start(context.Context) error {
 func (b *fakeBackfill) Shutdown(context.Context) error {
 	b.ev.add("backfill.shutdown")
 	return nil
+}
+
+// recordingWatch wraps the real watch runner and records its lifecycle.
+type recordingWatch struct {
+	ev    *events
+	watch *worker.Watch
+}
+
+func (w *recordingWatch) Start(ctx context.Context) error {
+	w.ev.add("watch.start")
+	return w.watch.Start(ctx)
+}
+
+func (w *recordingWatch) Shutdown(ctx context.Context) error {
+	w.ev.add("watch.shutdown")
+	return w.watch.Shutdown(ctx)
+}
+
+// nopSink is a watch sink that records nothing.
+type nopSink struct{}
+
+func (nopSink) HandleMessage(context.Context, service.LiveMessage) error { return nil }
+func (nopSink) HandleGap(context.Context, service.LiveGap) error         { return nil }
+func (nopSink) SetRunning(bool)                                          {}
+func (nopSink) QueuePendingGaps(context.Context) error                   { return nil }
+
+// installWatchCatalog adds a catalog with the fake backfill runner and the
+// real watch runner over the client and the login service.
+func (f *fakeTelegram) installWatchCatalog(a *app.App, b *fakeBackfill, fence <-chan struct{}, got **worker.Watch) *app.App {
+	return a.WithCatalog(func(_ app.InstanceLock, client app.TelegramClient, login *service.LoginService, _ app.DownloadWorker) (*app.Catalog, error) {
+		f.ev.add("catalog.new")
+		w, err := worker.NewWatch(worker.WatchConfig{Updates: client, Sink: nopSink{}, Login: login, Fence: fence})
+		if err != nil {
+			return nil, err
+		}
+		*got = w
+		return &app.Catalog{Backfill: b, Watch: &recordingWatch{ev: f.ev, watch: w}}, nil
+	})
 }
 
 // installCatalog adds a catalog with the fake runner to an app.

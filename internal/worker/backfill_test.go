@@ -785,3 +785,51 @@ func TestBackfillSuccessResetsTheJobFailures(t *testing.T) {
 		t.Fatalf("job = %+v, want queued after a success between failures", job)
 	}
 }
+
+// An ended job reports its channel, so a pending gap can follow it; a job
+// requeued at shutdown does not.
+func TestBackfillReportsEndedJobs(t *testing.T) {
+	tests := []struct {
+		name   string
+		cancel bool
+		fail   bool
+		want   []int64
+	}{
+		{name: "done", want: []int64{bfChannel}},
+		{name: "cancelled", cancel: true, want: []int64{bfChannel}},
+		{name: "failed", fail: true, want: []int64{bfChannel}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newBFHarness(t, 250, 100)
+			var got []int64
+			h.runner.finished = func(_ context.Context, channelID int64) { got = append(got, channelID) }
+			h.autoAdvance(t)
+			id := h.queue.add(0, 0)
+			h.hist.beforeCall = func(n int, _ context.Context) error {
+				switch {
+				case tt.cancel && n == 2:
+					h.queue.set(id, func(j *service.Job) { j.Status = service.JobCancelled })
+				case tt.fail:
+					return service.ErrChannelNotReadable
+				}
+				return nil
+			}
+			h.runOne(t.Context(), t)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("reported %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	h := newBFHarness(t, 250, 100)
+	var got []int64
+	h.runner.finished = func(_ context.Context, channelID int64) { got = append(got, channelID) }
+	h.queue.add(0, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h.runOne(ctx, t)
+	if len(got) != 0 {
+		t.Errorf("a requeued job was reported: %v", got)
+	}
+}

@@ -67,6 +67,7 @@ type TelegramClient interface {
 	service.TelegramConnection
 	service.TelegramFiles
 	service.TelegramChannels
+	service.TelegramUpdates
 	// Start connects; ctx bounds the startup only.
 	Start(ctx context.Context) error
 	// Stop stops the client without waiting.
@@ -111,13 +112,28 @@ type BackfillRunner interface {
 	Shutdown(ctx context.Context) error
 }
 
+// WatchRunner runs the live update stream.
+type WatchRunner interface {
+	// Start runs the watch in the background under ctx: the update
+	// manager runs while the login is authorized.
+	Start(ctx context.Context) error
+	// Shutdown stops the update manager and waits until ctx ends.
+	Shutdown(ctx context.Context) error
+}
+
 // Catalog is the registered channels, the backfill jobs and the documents:
-// the services behind their endpoints and the backfill runner.
+// the services behind their endpoints, the backfill runner and the live
+// watch.
 type Catalog struct {
 	Channels  handlers.ChannelService
 	Jobs      handlers.JobService
 	Documents handlers.DocumentService
 	Backfill  BackfillRunner
+	// Watch, when set, records new posts; it starts after the backfill
+	// runner and stops before it.
+	Watch WatchRunner
+	// WatchStatus, when set, serves GET /watch/status.
+	WatchStatus handlers.WatchService
 }
 
 // CatalogFactory builds the catalog once the instance lock is held and the
@@ -138,6 +154,7 @@ type Handlers struct {
 	channelsHandler           *handlers.ChannelsHandler
 	jobsHandler               *handlers.JobsHandler
 	documentsHandler          *handlers.DocumentsHandler
+	watchHandler              *handlers.WatchHandler
 }
 
 // App wires configuration, logging, observability and HTTP handlers onto a
@@ -269,13 +286,13 @@ func (app *App) setReady() {
 //
 // Start order: acquire the instance lock, start the Telegram client, check
 // its authorization, start the download worker, start the backfill runner,
-// then start HTTP. When the lock is held elsewhere Run fails before any
-// Telegram client exists. Shutdown runs in reverse under one deadline:
-// clear readiness, stop HTTP (intake), stop the backfill runner (which
-// leaves its job queued at its last checkpoint), stop the download worker
-// (which requeues the download in progress), cancel login steps, stop the
-// client, release the lock. MySQL and telemetry are closed by the caller
-// after Run returns.
+// start the live watch, then start HTTP. When the lock is held elsewhere
+// Run fails before any Telegram client exists. Shutdown runs in reverse
+// under one deadline: clear readiness, stop intake (HTTP, then the live
+// watch's update manager), stop the backfill runner (which leaves its job
+// queued at its last checkpoint), stop the download worker (which requeues
+// the download in progress), cancel login steps, stop the client, release
+// the lock. MySQL and telemetry are closed by the caller after Run returns.
 //
 // The lock is watched from the moment it is acquired until Run returns.
 // When it is lost, at any point, the client is stopped at once, then shut
@@ -371,6 +388,15 @@ func (app *App) Run(ctx context.Context) error {
 		app.catalog = catalog
 		if guard.isLost() {
 			return st.stop(ctx, nil)
+		}
+		if catalog.Watch != nil {
+			if err := catalog.Watch.Start(runCtx); err != nil {
+				return st.stop(ctx, fmt.Errorf("starting the live watch: %w", err))
+			}
+			st.watch = catalog.Watch
+			if guard.isLost() {
+				return st.stop(ctx, nil)
+			}
 		}
 	}
 
@@ -498,6 +524,7 @@ type stopper struct {
 	login       *service.LoginService
 	worker      DownloadWorker
 	backfill    BackfillRunner
+	watch       WatchRunner
 	httpStarted bool
 }
 
@@ -533,6 +560,17 @@ func (s *stopper) stop(ctx context.Context, cause error) error {
 			errs = append(errs, fmt.Errorf("stopping the HTTP server: %w", err))
 		} else {
 			app.log.Info("Server shut down gracefully")
+		}
+	}
+	if s.watch != nil {
+		// Intake: the update manager stops before anything it records into
+		// and before the client it calls through. After a lock loss it has
+		// already stopped on the fence and written nothing.
+		if err := s.watch.Shutdown(sctx); err != nil {
+			app.log.Error("Error stopping the live watch", "error", err)
+			errs = append(errs, fmt.Errorf("stopping the live watch: %w", err))
+		} else {
+			app.log.Info("Live watch stopped")
 		}
 	}
 	if s.backfill != nil {

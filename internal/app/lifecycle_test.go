@@ -21,6 +21,7 @@ import (
 	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/server"
+	"github.com/martinezsaweczko/telegram-download-golang/internal/worker"
 )
 
 // recordingServer records when HTTP starts and stops.
@@ -454,4 +455,101 @@ type deadlineLock struct {
 func (l *deadlineLock) Release(ctx context.Context) error {
 	*l.got, _ = ctx.Deadline()
 	return l.fakeLock.Release(ctx)
+}
+
+// eventIndex returns the position of name in events, or -1.
+func eventIndex(events []string, name string) int {
+	for i, e := range events {
+		if e == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestRunStartsTheWatchAfterTheBackfillAndStopsItBeforeTheClient(t *testing.T) {
+	tg := newFakeTelegram()
+	tg.client.status = service.AuthStatus{Authorized: true, User: service.TelegramUser{ID: 5}}
+	downloads := &fakeWorker{ev: tg.ev}
+	backfill := &fakeBackfill{ev: tg.ev}
+	var watch *worker.Watch
+	l := runLifecycleWithWorker(t, tg, nil, downloads, func(a *app.App) *app.App {
+		return tg.installWatchCatalog(a, backfill, tg.lock.Lost(), &watch)
+	})
+	l.waitReady(t)
+	if id := <-tg.client.watching; id != 5 {
+		t.Fatalf("update manager runs for user %d, want 5", id)
+	}
+	l.stop()
+	if err := l.wait(t); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	<-watch.Done()
+	got := tg.ev.get()
+	start := []string{
+		"lock.acquire", "telegram.new", "telegram.start", "telegram.auth_status", "downloads.new", "downloads.start",
+		"catalog.new", "backfill.start", "watch.start",
+	}
+	if !reflect.DeepEqual(got[:len(start)], start) {
+		t.Errorf("startup = %v\nwant      %v", got[:len(start)], start)
+	}
+	// The watch is shut down with intake, after HTTP and before the
+	// backfill, the downloads and the client. Its update manager runs under
+	// the run context, so it may stop even earlier, as soon as shutdown
+	// begins; it always stops before the client.
+	order := []string{"http.stop", "watch.shutdown", "backfill.shutdown", "downloads.shutdown", "telegram.shutdown", "lock.release"}
+	last := -1
+	for _, e := range order {
+		i := eventIndex(got, e)
+		if i <= last {
+			t.Fatalf("lifecycle = %v: %s out of order, want %v", got, e, order)
+		}
+		last = i
+	}
+	if i := eventIndex(got, "updates.stop"); i < 0 || i > eventIndex(got, "backfill.shutdown") {
+		t.Errorf("lifecycle = %v: the update manager stopped after the watch's shutdown returned", got)
+	}
+}
+
+func TestRunStopsTheWatchWhenTheLockIsLost(t *testing.T) {
+	tg := newFakeTelegram()
+	tg.client.status = service.AuthStatus{Authorized: true, User: service.TelegramUser{ID: 5}}
+	var watch *worker.Watch
+	l := runLifecycleWithWorker(t, tg, nil, nil, func(a *app.App) *app.App {
+		return tg.installWatchCatalog(a, &fakeBackfill{ev: tg.ev}, tg.lock.Lost(), &watch)
+	})
+	l.waitReady(t)
+	<-tg.client.watching
+	tg.lock.lose()
+	// The watch stops on the fence by itself, without waiting for the
+	// shutdown, and the client is stopped at once.
+	<-watch.Done()
+	waitStopped(t, tg.client, "while watching")
+	if err := l.wait(t); !errors.Is(err, app.ErrInstanceLockLost) {
+		t.Fatalf("Run() error = %v, want ErrInstanceLockLost", err)
+	}
+	got := tg.ev.get()
+	if eventIndex(got, "updates.stop") < 0 || eventIndex(got, "telegram.stop") > eventIndex(got, "telegram.shutdown") {
+		t.Errorf("lifecycle = %v", got)
+	}
+	if n := strings.Count(strings.Join(got, ","), "updates.run"); n != 1 {
+		t.Errorf("update manager started %d times, want 1 (never after the loss)", n)
+	}
+}
+
+func TestRunWatchWaitsForALogin(t *testing.T) {
+	tg := newFakeTelegram() // unauthorized session
+	var watch *worker.Watch
+	l := runLifecycleWithWorker(t, tg, nil, nil, func(a *app.App) *app.App {
+		return tg.installWatchCatalog(a, &fakeBackfill{ev: tg.ev}, tg.lock.Lost(), &watch)
+	})
+	l.waitReady(t)
+	l.stop()
+	if err := l.wait(t); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	<-watch.Done()
+	if got := tg.ev.get(); eventIndex(got, "updates.run") >= 0 {
+		t.Errorf("update manager ran while logged out: %v", got)
+	}
 }

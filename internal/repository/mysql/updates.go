@@ -7,6 +7,8 @@ import (
 	"fmt"
 
 	gomysql "github.com/go-sql-driver/mysql"
+
+	"github.com/martinezsaweczko/telegram-download-golang/internal/service"
 )
 
 // MySQL error numbers.
@@ -52,9 +54,13 @@ func isTransient(err error) bool {
 var ErrStateNotFound = errors.New("update state not found")
 
 // UpdateState is a user's common update state, as in gotd's updates.State.
-type UpdateState struct {
-	Pts, Qts, Date, Seq int
-}
+type UpdateState = service.UpdateState
+
+var (
+	_ service.UpdateStateStore       = (*UpdateStateStore)(nil)
+	_ service.UserAccessHashStore    = (*UpdateStateStore)(nil)
+	_ service.ChannelAccessHashStore = (*UpdateStateStore)(nil)
+)
 
 // UpdateStateStore persists gotd's update state and channel access hashes.
 // It mirrors updates.StateStorage, updates.ChannelAccessHasher and

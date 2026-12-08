@@ -31,8 +31,9 @@ type JobStore struct {
 }
 
 var (
-	_ service.JobRepository = (*JobStore)(nil)
-	_ service.BackfillQueue = (*JobStore)(nil)
+	_ service.JobRepository    = (*JobStore)(nil)
+	_ service.BackfillQueue    = (*JobStore)(nil)
+	_ service.GapJobRepository = (*JobStore)(nil)
 )
 
 // NewJobStore returns a store over db.
@@ -40,7 +41,7 @@ func NewJobStore(db *sql.DB) *JobStore {
 	return &JobStore{db: db}
 }
 
-const jobColumns = `id, kind, channel_id, status, from_message_id, to_message_id, cursor_message_id,
+const jobColumns = `id, kind, origin, channel_id, status, from_message_id, to_message_id, cursor_message_id,
 	messages_scanned, documents_queued, documents_skipped, last_error, created_at, updated_at, started_at, finished_at`
 
 // CreateBackfill queues a backfill job. The insert selects the channel row
@@ -49,11 +50,15 @@ const jobColumns = `id, kind, channel_id, status, from_message_id, to_message_id
 // service.ErrChannelDisabled). The unique key on active_channel_id refuses
 // a second queued or running job for the channel (*service.ActiveJobError).
 // Zero bounds are stored as NULL. Deadlocks and lock wait timeouts are
-// retried.
-func (s *JobStore) CreateBackfill(ctx context.Context, channelID, fromMessageID, toMessageID int64) (job service.Job, err error) {
+// retried. The job's origin is manual.
+func (s *JobStore) CreateBackfill(ctx context.Context, channelID, fromMessageID, toMessageID int64) (service.Job, error) {
+	return s.createBackfill(ctx, service.JobOriginManual, channelID, fromMessageID, toMessageID)
+}
+
+func (s *JobStore) createBackfill(ctx context.Context, origin service.JobOrigin, channelID, fromMessageID, toMessageID int64) (job service.Job, err error) {
 	var id int64
 	err = retryTransient(ctx, func() error {
-		id, err = s.insertBackfill(ctx, channelID, fromMessageID, toMessageID)
+		id, err = s.insertBackfill(ctx, origin, channelID, fromMessageID, toMessageID)
 		return err
 	})
 	if err != nil {
@@ -62,11 +67,11 @@ func (s *JobStore) CreateBackfill(ctx context.Context, channelID, fromMessageID,
 	return s.GetJob(ctx, id)
 }
 
-func (s *JobStore) insertBackfill(ctx context.Context, channelID, fromMessageID, toMessageID int64) (int64, error) {
+func (s *JobStore) insertBackfill(ctx context.Context, origin service.JobOrigin, channelID, fromMessageID, toMessageID int64) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO jobs (kind, channel_id, from_message_id, to_message_id)
-		SELECT 'backfill', channel_id, ?, ? FROM channels WHERE channel_id = ? AND enabled FOR SHARE`,
-		nullID(fromMessageID), nullID(toMessageID), channelID)
+		`INSERT INTO jobs (kind, origin, channel_id, from_message_id, to_message_id)
+		SELECT 'backfill', ?, channel_id, ?, ? FROM channels WHERE channel_id = ? AND enabled FOR SHARE`,
+		string(origin), nullID(fromMessageID), nullID(toMessageID), channelID)
 	if myErr, ok := errors.AsType[*gomysql.MySQLError](err); ok {
 		switch myErr.Number {
 		case mysqlErrDupEntry:
@@ -100,14 +105,15 @@ func (s *JobStore) insertBackfill(ctx context.Context, channelID, fromMessageID,
 	return id, nil
 }
 
-// LastBackfillActivity returns when the channel's backfills last talked to
-// Telegram: the latest finished_at of a done job or started_at of a
-// cancelled one that had started. Zero when there is none.
+// LastBackfillActivity returns when the channel's manual backfills last
+// talked to Telegram: the latest finished_at of a done job or started_at
+// of a cancelled one that had started. Gap jobs do not count. Zero when
+// there is none.
 func (s *JobStore) LastBackfillActivity(ctx context.Context, channelID int64) (time.Time, error) {
 	var t sql.NullTime
 	err := s.db.QueryRowContext(ctx,
 		`SELECT MAX(CASE status WHEN 'done' THEN finished_at WHEN 'cancelled' THEN started_at END)
-		FROM jobs WHERE channel_id = ?`, channelID).Scan(&t)
+		FROM jobs WHERE channel_id = ? AND origin = 'manual'`, channelID).Scan(&t)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("reading the last backfill of channel %d: %w", channelID, err)
 	}
@@ -439,17 +445,17 @@ func (s *JobStore) transition(ctx context.Context, id int64, action, query strin
 func scanJob(r scanner) (service.Job, error) {
 	var (
 		j                 service.Job
-		status            string
+		status, origin    string
 		from, to, cursor  sql.NullInt64
 		lastError         sql.NullString
 		started, finished sql.NullTime
 	)
-	if err := r.Scan(&j.ID, &j.Kind, &j.ChannelID, &status, &from, &to, &cursor,
+	if err := r.Scan(&j.ID, &j.Kind, &origin, &j.ChannelID, &status, &from, &to, &cursor,
 		&j.MessagesScanned, &j.DocumentsQueued, &j.DocumentsSkipped, &lastError,
 		&j.CreatedAt, &j.UpdatedAt, &started, &finished); err != nil {
 		return service.Job{}, err
 	}
-	j.Status = service.JobStatus(status)
+	j.Status, j.Origin = service.JobStatus(status), service.JobOrigin(origin)
 	j.FromMessageID, j.ToMessageID, j.CursorMessageID = from.Int64, to.Int64, cursor.Int64
 	j.LastError = lastError.String
 	j.StartedAt, j.FinishedAt = started.Time, finished.Time

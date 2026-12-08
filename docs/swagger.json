@@ -1215,6 +1215,37 @@
                     }
                 }
             }
+        },
+        "/watch/status": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "description": "Reports whether new posts of the registered channels are being recorded, when the latest update arrived, and what the watch recorded, skipped and ignored since the process started. The login state is at /telegram/status.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "watch"
+                ],
+                "summary": "Live watch status",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/model.WatchStatus"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/model.HTTPError"
+                        }
+                    }
+                }
+            }
         }
     },
     "definitions": {
@@ -1465,6 +1496,14 @@
                 },
                 "messages_scanned": {
                     "type": "integer"
+                },
+                "origin": {
+                    "description": "Origin is manual for a job created through the API, gap for one the\nlive watch created to recover missed messages.",
+                    "type": "string",
+                    "enum": [
+                        "manual",
+                        "gap"
+                    ]
                 },
                 "started_at": {
                     "type": "string"
@@ -1762,6 +1801,59 @@
                 },
                 "version": {
                     "type": "string"
+                }
+            }
+        },
+        "model.WatchStatus": {
+            "type": "object",
+            "properties": {
+                "duplicates": {
+                    "description": "Duplicates counts documents already known (redeliveries, edits, or\nfound by a backfill first).",
+                    "type": "integer"
+                },
+                "enabled": {
+                    "description": "Enabled is false when the service runs without updates\n(-watch-enabled=false).",
+                    "type": "boolean"
+                },
+                "gap_jobs": {
+                    "description": "GapJobs counts backfill jobs queued to recover missed messages.",
+                    "type": "integer"
+                },
+                "gaps_dropped": {
+                    "description": "GapsDropped counts gaps of unknown extent, never backfilled: no\nmessage of the channel known yet, or its newest message unknown.",
+                    "type": "integer"
+                },
+                "gaps_reported": {
+                    "description": "GapsReported counts missed ranges Telegram reported, stored as the\nchannel's pending range until gap jobs cover it.",
+                    "type": "integer"
+                },
+                "gaps_truncated": {
+                    "description": "GapsTruncated counts gap jobs that left the older part of their\nrange pending, because it was larger than -watch-gap-max-messages.",
+                    "type": "integer"
+                },
+                "ignored": {
+                    "description": "Ignored counts messages that recorded nothing: channels not\nregistered or disabled, no document, or another MIME type.",
+                    "type": "integer"
+                },
+                "last_update_at": {
+                    "description": "LastUpdateAt is when the latest channel message or gap arrived.",
+                    "type": "string"
+                },
+                "over_cap": {
+                    "description": "OverCap counts documents not queued because their channel reached\n-watch-channel-docs-per-hour.",
+                    "type": "integer"
+                },
+                "recorded": {
+                    "description": "Recorded counts documents queued for download.",
+                    "type": "integer"
+                },
+                "running": {
+                    "description": "Running is true while the update stream is processed: the account is\nauthorized and the update manager runs.",
+                    "type": "boolean"
+                },
+                "skipped": {
+                    "description": "Skipped counts documents recorded as skipped (protected content).",
+                    "type": "integer"
                 }
             }
         }

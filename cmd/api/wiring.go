@@ -87,6 +87,14 @@ func newTelegramClient(db *sql.DB, cfg *config.Config, log *slog.Logger, meter m
 	if err != nil {
 		return nil, err
 	}
+	updateState := mysqlrepo.NewUpdateStateStore(db)
+	var updates *tgclient.UpdatesConfig
+	if cfg.Watch.Enabled {
+		updates = &tgclient.UpdatesConfig{
+			State:            fencedUpdateState{UpdateStateStore: updateState, lost: lock.Lost()},
+			UserAccessHashes: fencedUserHashes{store: updateState, lost: lock.Lost()},
+		}
+	}
 	client, err := tgclient.New(tgclient.Config{
 		APIID:           cfg.Telegram.APIID,
 		APIHash:         cfg.Telegram.APIHash.Reveal(),
@@ -96,7 +104,8 @@ func newTelegramClient(db *sql.DB, cfg *config.Config, log *slog.Logger, meter m
 		MeterProvider:   meter,
 		Log:             log,
 		DownloadThreads: cfg.Download.Threads,
-		AccessHashes:    fencedAccessHashes{store: mysqlrepo.NewUpdateStateStore(db), lost: lock.Lost()},
+		AccessHashes:    fencedAccessHashes{store: updateState, lost: lock.Lost()},
+		Updates:         updates,
 	})
 	if err != nil {
 		return nil, err
@@ -198,10 +207,12 @@ func (d *downloads) Shutdown(ctx context.Context) error {
 	return d.store.Close()
 }
 
-// newCatalog builds the services behind the channel, job and document
-// endpoints and the backfill runner. The runner wakes the download worker
-// after queueing documents; a new job wakes the runner. Neither writes once
-// the instance lock is lost.
+// newCatalog builds the services behind the channel, job, document and
+// watch endpoints, the backfill runner and, with -watch-enabled, the live
+// watch. The runner and the watch wake the download worker after queueing
+// documents; a new job, manual or gap, wakes the runner. A channel change
+// refreshes the watch's channel cache. None writes once the instance lock
+// is lost.
 func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.InstanceLock, client app.TelegramClient, login *service.LoginService, downloads app.DownloadWorker) (*app.Catalog, error) {
 	channels := mysqlrepo.NewChannelStore(db)
 	jobs := mysqlrepo.NewJobStore(db)
@@ -209,12 +220,17 @@ func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.Insta
 	if downloads != nil {
 		waker = downloads
 	}
+	// The runner reports ended jobs to the watch service, which wakes the
+	// runner after queueing a gap job; the service is built next, before
+	// anything starts.
+	var watchService *service.WatchService
 	runner, err := worker.NewBackfill(worker.BackfillConfig{
 		Jobs:            jobs,
 		Telegram:        client,
 		AccessHashes:    mysqlrepo.NewUpdateStateStore(db),
 		Login:           login,
 		Downloads:       waker,
+		JobFinished:     func(ctx context.Context, channelID int64) { watchService.JobFinished(ctx, channelID) },
 		Fence:           lock.Lost(),
 		PageSize:        cfg.Backfill.PageSize,
 		PageDelay:       cfg.Backfill.PageDelay,
@@ -225,9 +241,40 @@ func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.Insta
 	if err != nil {
 		return nil, err
 	}
+	wakeDownloads := func() {}
+	if downloads != nil {
+		wakeDownloads = downloads.Wake
+	}
+	watchService, err = service.NewWatchService(service.WatchServiceConfig{
+		Enabled:            cfg.Watch.Enabled,
+		Channels:           channels,
+		Live:               mysqlrepo.NewLiveStore(db),
+		Jobs:               jobs,
+		WakeDownloads:      wakeDownloads,
+		WakeBackfill:       runner.Wake,
+		Fence:              lock.Lost(),
+		GapCooldown:        cfg.Watch.GapCooldown,
+		GapGlobalInterval:  cfg.Watch.GapGlobalInterval,
+		GapMaxMessages:     cfg.Watch.GapMaxMessages,
+		ChannelCacheTTL:    cfg.Watch.ChannelCacheTTL,
+		ChannelDocsPerHour: cfg.Watch.ChannelDocsPerHour,
+		Log:                log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var watch app.WatchRunner
+	if cfg.Watch.Enabled {
+		w, err := worker.NewWatch(worker.WatchConfig{Updates: client, Sink: watchService, Login: login, Fence: lock.Lost(), Log: log})
+		if err != nil {
+			return nil, err
+		}
+		watch = w
+	}
 	channelService, err := service.NewChannelService(service.ChannelServiceConfig{
 		Channels: channels, Telegram: client, Login: login,
 		DialogsCacheTTL: cfg.Channels.DialogsCacheTTL, ResolvesPerHour: cfg.Channels.ResolvesPerHour, MaxChannels: cfg.Channels.MaxChannels,
+		Changed: watchService.InvalidateChannels,
 	})
 	if err != nil {
 		return nil, err
@@ -240,7 +287,96 @@ func newCatalog(db *sql.DB, cfg *config.Config, log *slog.Logger, lock app.Insta
 	if err != nil {
 		return nil, err
 	}
-	return &app.Catalog{Channels: channelService, Jobs: jobService, Documents: documentService, Backfill: runner}, nil
+	return &app.Catalog{
+		Channels: channelService, Jobs: jobService, Documents: documentService, Backfill: runner,
+		Watch: watch, WatchStatus: watchService,
+	}, nil
+}
+
+// fencedUpdateState stores the update state (pts, qts, date, seq and the
+// channels' pts) and refuses writes once lost is closed, so a stopping
+// update manager never moves the checkpoint of the instance that now
+// holds the lock.
+type fencedUpdateState struct {
+	service.UpdateStateStore
+	lost <-chan struct{}
+}
+
+// fenced returns service.ErrFenced once the lock is lost.
+func fenced(lost <-chan struct{}, what string) error {
+	select {
+	case <-lost:
+		return fmt.Errorf("refusing to store %s: %w", what, service.ErrFenced)
+	default:
+		return nil
+	}
+}
+
+func (f fencedUpdateState) SetState(ctx context.Context, userID int64, state service.UpdateState) error {
+	if err := fenced(f.lost, "the update state"); err != nil {
+		return err
+	}
+	return f.UpdateStateStore.SetState(ctx, userID, state)
+}
+
+func (f fencedUpdateState) SetPts(ctx context.Context, userID int64, pts int) error {
+	if err := fenced(f.lost, "the update state"); err != nil {
+		return err
+	}
+	return f.UpdateStateStore.SetPts(ctx, userID, pts)
+}
+
+func (f fencedUpdateState) SetQts(ctx context.Context, userID int64, qts int) error {
+	if err := fenced(f.lost, "the update state"); err != nil {
+		return err
+	}
+	return f.UpdateStateStore.SetQts(ctx, userID, qts)
+}
+
+func (f fencedUpdateState) SetDate(ctx context.Context, userID int64, date int) error {
+	if err := fenced(f.lost, "the update state"); err != nil {
+		return err
+	}
+	return f.UpdateStateStore.SetDate(ctx, userID, date)
+}
+
+func (f fencedUpdateState) SetSeq(ctx context.Context, userID int64, seq int) error {
+	if err := fenced(f.lost, "the update state"); err != nil {
+		return err
+	}
+	return f.UpdateStateStore.SetSeq(ctx, userID, seq)
+}
+
+func (f fencedUpdateState) SetDateSeq(ctx context.Context, userID int64, date, seq int) error {
+	if err := fenced(f.lost, "the update state"); err != nil {
+		return err
+	}
+	return f.UpdateStateStore.SetDateSeq(ctx, userID, date, seq)
+}
+
+func (f fencedUpdateState) SetChannelPts(ctx context.Context, userID, channelID int64, pts int) error {
+	if err := fenced(f.lost, "a channel's update state"); err != nil {
+		return err
+	}
+	return f.UpdateStateStore.SetChannelPts(ctx, userID, channelID, pts)
+}
+
+// fencedUserHashes stores the user access hashes the update stream sees,
+// and refuses writes once lost is closed.
+type fencedUserHashes struct {
+	store service.UserAccessHashStore
+	lost  <-chan struct{}
+}
+
+func (f fencedUserHashes) GetUserAccessHash(ctx context.Context, userID, targetUserID int64) (int64, bool, error) {
+	return f.store.GetUserAccessHash(ctx, userID, targetUserID)
+}
+
+func (f fencedUserHashes) SetUserAccessHash(ctx context.Context, userID, targetUserID, accessHash int64) error {
+	if err := fenced(f.lost, "a user access hash"); err != nil {
+		return err
+	}
+	return f.store.SetUserAccessHash(ctx, userID, targetUserID, accessHash)
 }
 
 // errAccessHashWriteRefused is returned for an access hash write after the
