@@ -26,7 +26,7 @@ Built on [`gotd/td`](https://github.com/gotd/td) (pure Go, no cgo) and MySQL 8.4
 
 ## Getting started
 
-Use the Go version from [`go.mod`](go.mod) and `.go-version` (1.27.4). If your version manager does not have it, run with `GOTOOLCHAIN=go1.27.4` and Go downloads it.
+Use the Go version from [`go.mod`](go.mod) and `.go-version` (1.27.5). If your version manager does not have it, run with `GOTOOLCHAIN=go1.27.5` and Go downloads it.
 
 1. Generate the JWT signing keys (written to the gitignored `keys/`), unless you [run without authentication](#running-without-authentication):
 

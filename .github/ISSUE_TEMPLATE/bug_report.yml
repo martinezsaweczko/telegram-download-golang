@@ -55,7 +55,7 @@ body:
       description: OS, architecture, Go version, and how the service runs (binary, Docker, Kubernetes).
       placeholder: |
         - OS/arch: linux/amd64
-        - Go: 1.27.4
+        - Go: 1.27.5
         - Runtime: Docker
     validations:
       required: true
