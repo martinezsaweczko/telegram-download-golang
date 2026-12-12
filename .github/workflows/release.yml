@@ -36,7 +36,10 @@ jobs:
           distribution: goreleaser
           # Keep in line with GORELEASER_VERSION in the Makefile; move both together.
           version: v2.18.3
-          args: release --clean
+          # One cold build peaks near 5 GB (gotd's generated tg package); the
+          # default runs one build per CPU and the runner, with 16 GB, kills
+          # GoReleaser without an error. Two at a time stays well below.
+          args: release --clean --parallelism 2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Attest build provenance of release archives
