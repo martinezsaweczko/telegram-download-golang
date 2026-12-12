@@ -39,6 +39,10 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Codecov authenticates the upload with GitHub's OIDC token; no secret.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,6 +61,14 @@ jobs:
           name: coverage
           path: coverage.out
           retention-days: 14
+      # Feeds the README coverage badge. Fork PRs get no OIDC token and upload
+      # tokenless instead. A Codecov outage never fails CI.
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage.out
+          disable_search: true
+          use_oidc: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
+          fail_ci_if_error: false
 
   integration:
     name: Integration

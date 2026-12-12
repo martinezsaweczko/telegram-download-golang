@@ -6,6 +6,10 @@ A Go service that downloads PDFs and other files from Telegram channels, signed 
 
 [![CI](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml)
+[![Coverage](https://codecov.io/gh/martinezsaweczko/telegram-download-golang/graph/badge.svg)](https://codecov.io/gh/martinezsaweczko/telegram-download-golang)
+[![Release](https://img.shields.io/github/v/release/martinezsaweczko/telegram-download-golang?sort=semver)](https://github.com/martinezsaweczko/telegram-download-golang/releases/latest)
+[![Container image](https://img.shields.io/badge/image-ghcr.io-blue?logo=docker)](https://github.com/martinezsaweczko/telegram-download-golang/pkgs/container/telegram-download-golang)
+[![Go Report Card](https://goreportcard.com/badge/github.com/martinezsaweczko/telegram-download-golang)](https://goreportcard.com/report/github.com/martinezsaweczko/telegram-download-golang)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go version](https://img.shields.io/github/go-mod/go-version/martinezsaweczko/telegram-download-golang)](go.mod)
 
