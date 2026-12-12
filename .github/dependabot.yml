@@ -9,6 +9,10 @@ updates:
     groups:
       go-minor-patch:
         update-types: [minor, patch]
+        # gotd is v0 and breaks its API often: it gets its own PR, merged only
+        # after reading the release notes (see AGENTS.md, "Do not touch").
+        exclude-patterns:
+          - "github.com/gotd/*"
 
   - package-ecosystem: github-actions
     directory: /
