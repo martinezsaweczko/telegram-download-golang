@@ -147,6 +147,7 @@ func TestSignIn(t *testing.T) {
 }
 
 func TestCheckPassword(t *testing.T) {
+	t.Parallel()
 	f := newFakeTelegram(t)
 	f.on(&tg.AccountGetPasswordRequest{}, result(testAccountPassword(t)))
 	f.on(&tg.AuthCheckPasswordRequest{}, func(req bin.Encoder) (bin.Encoder, error) {
@@ -210,6 +211,7 @@ func TestAuthStatus(t *testing.T) {
 // TestLoginErrorMapping drives each login operation into Telegram errors
 // built with tgerr and checks the typed service error.
 func TestLoginErrorMapping(t *testing.T) {
+	t.Parallel()
 	type call func(ops *authOps, ctx context.Context) error
 	sendCode := func(ops *authOps, ctx context.Context) error { _, err := ops.SendCode(ctx); return err }
 	signIn := func(ops *authOps, ctx context.Context) error {
@@ -247,6 +249,7 @@ func TestLoginErrorMapping(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			f := newFakeTelegram(t)
 			f.on(&tg.AccountGetPasswordRequest{}, result(testAccountPassword(t)))
 			f.on(tt.req, tt.answer)

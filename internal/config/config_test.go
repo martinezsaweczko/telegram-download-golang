@@ -11,18 +11,26 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
 )
 
-// writeKeys writes a fresh RSA key pair to a temporary directory and returns
-// an environment that points the JWT settings at it.
+// testKey is one throwaway RSA key pair for the whole test binary. Generating
+// a 2048-bit key takes about a second under the race detector, and almost
+// every test needs one, so generating it per test made this package slow.
+var testKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, 2048)
+})
+
+// writeKeys writes the test key pair to a fresh temporary directory and
+// returns an environment that points the JWT settings at it.
 func writeKeys(t *testing.T) map[string]string {
 	t.Helper()
 	dir := t.TempDir()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := testKey()
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}

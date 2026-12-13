@@ -120,6 +120,7 @@ func newClusterClientWith(t *testing.T, c *cluster.Cluster, store SessionStore, 
 // The first sign in gets FLOOD_WAIT_1: the Waiter must be running to wait
 // it out and retry, and its callback must report the wait.
 func TestClientLifecycleAndLogin(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs an in-process MTProto server")
 	}
@@ -200,6 +201,7 @@ func TestClientLifecycleAndLogin(t *testing.T) {
 // is returned through the real Waiter, not waited out, and still maps to
 // the typed error with its duration.
 func TestClientLongFloodWaitIsTyped(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs an in-process MTProto server")
 	}
@@ -236,6 +238,7 @@ func TestClientLongFloodWaitIsTyped(t *testing.T) {
 }
 
 func TestClientStopEndsTheClient(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs an in-process MTProto server")
 	}
@@ -258,6 +261,7 @@ func TestClientStopEndsTheClient(t *testing.T) {
 }
 
 func TestClientStartFailsWithinItsContext(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs an in-process MTProto server")
 	}
