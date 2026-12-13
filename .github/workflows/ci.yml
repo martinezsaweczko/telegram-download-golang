@@ -39,10 +39,6 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      # Codecov authenticates the upload with GitHub's OIDC token; no secret.
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,28 +48,16 @@ jobs:
           go-version-file: go.mod
           cache: true
       # Tests generate their own throwaway keys; `make keys` is not needed.
-      - name: Run tests with race detector and coverage
-        run: go test -race -count=1 -coverprofile=coverage.out -covermode=atomic ./...
-      - name: Coverage summary
-        run: go tool cover -func=coverage.out | tail -n 1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage
-          path: coverage.out
-          retention-days: 14
-      # Feeds the README coverage badge. Fork PRs get no OIDC token and upload
-      # tokenless instead. A Codecov outage never fails CI.
-      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          files: coverage.out
-          disable_search: true
-          use_oidc: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
-          fail_ci_if_error: false
+      # Coverage comes from the Integration job, which runs these tests too.
+      - name: Run tests with race detector
+        run: make test
 
   integration:
     name: Integration
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      coverage: ${{ steps.coverage.outputs.total }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,8 +69,82 @@ jobs:
       # The runner's Docker is found automatically, with Ryuk enabled to reap
       # the container if the job dies. The tests start a MySQL 8.4 container
       # and fail, rather than skip, if they cannot.
-      - name: Run integration tests against MySQL 8.4
-        run: make test-integration
+      # With the integration tag the run includes the unit tests, so its
+      # coverage is the project's figure; `make coverage TAGS=integration`
+      # reproduces it locally.
+      - name: Run unit and integration tests against MySQL 8.4 with coverage
+        run: make coverage TAGS=integration
+      - name: Report coverage
+        id: coverage
+        run: |
+          total="$(make -s coverage-total)"
+          if ! printf '%s' "$total" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+            echo "Unexpected coverage total: '$total'"
+            exit 1
+          fi
+          echo "total=$total" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Test coverage"
+            echo
+            echo "Total: **${total}%** (unit and integration tests; generated \`docs\` package excluded)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 14
+
+  # Publishes the shields.io endpoint file behind the README coverage badge.
+  # The orphan `badges` branch holds a single commit with coverage.json only.
+  coverage-badge:
+    name: Coverage badge
+    needs: integration
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: coverage-badge
+      cancel-in-progress: false
+    steps:
+      - name: Publish coverage.json to the badges branch
+        env:
+          COVERAGE: ${{ needs.integration.outputs.coverage }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if ! printf '%s' "$COVERAGE" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+            echo "Unexpected coverage total: '$COVERAGE'"
+            exit 1
+          fi
+
+          color="$(awk -v c="$COVERAGE" 'BEGIN {
+            if (c >= 80) print "brightgreen"
+            else if (c >= 60) print "yellowgreen"
+            else if (c >= 40) print "yellow"
+            else print "orange"
+          }')"
+
+          workdir="$(mktemp -d)"
+          cd "$workdir"
+          printf '{"schemaVersion":1,"label":"coverage","message":"%s%%","color":"%s"}\n' \
+            "$COVERAGE" "$color" > coverage.json
+          cat coverage.json
+
+          git init --quiet --initial-branch=badges
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add coverage.json
+          git commit --quiet -m "chore(badges): coverage ${COVERAGE}% for ${SOURCE_SHA}"
+
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          echo "::add-mask::${auth}"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" \
+            push --force "${SERVER_URL}/${REPOSITORY}.git" HEAD:refs/heads/badges
 
   vuln:
     name: Vulnerability scan

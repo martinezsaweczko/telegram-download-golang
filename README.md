@@ -6,7 +6,7 @@ A Go service that downloads PDFs and other files from Telegram channels, signed 
 
 [![CI](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml/badge.svg)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/codeql.yml)
-[![Coverage](https://codecov.io/gh/martinezsaweczko/telegram-download-golang/graph/badge.svg)](https://codecov.io/gh/martinezsaweczko/telegram-download-golang)
+[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/martinezsaweczko/telegram-download-golang/badges/coverage.json)](https://github.com/martinezsaweczko/telegram-download-golang/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/martinezsaweczko/telegram-download-golang?sort=semver)](https://github.com/martinezsaweczko/telegram-download-golang/releases/latest)
 [![Container image](https://img.shields.io/badge/image-ghcr.io-blue?logo=docker)](https://github.com/martinezsaweczko/telegram-download-golang/pkgs/container/telegram-download-golang)
 [![Go Report Card](https://goreportcard.com/badge/github.com/martinezsaweczko/telegram-download-golang)](https://goreportcard.com/report/github.com/martinezsaweczko/telegram-download-golang)
@@ -128,6 +128,7 @@ Anyone who can reach the listen address then controls the Telegram account throu
 These live in GitHub settings, not in the code.
 
 - [ ] **Branch protection or a ruleset on `main`**: require pull requests and the CI checks `Lint`, `Test`, `Vulnerability scan`, `Verify generated files and build`, `Docker build` and `Analyze (Go)`.
+- [ ] **Leave the `badges` branch unprotected**: CI force-pushes the coverage badge to it, so a ruleset on all branches must exclude it. See [Test coverage](#test-coverage).
 - [ ] **GHCR package visibility** (Packages > package settings) after the first image is published.
 - [ ] **Private vulnerability reporting** (Settings > Security), used by [`SECURITY.md`](SECURITY.md).
 - [ ] **Dependabot alerts and security updates** (Settings > Security).
@@ -429,6 +430,7 @@ The Deployment runs **one replica with `strategy: Recreate`**, because Telegram 
 | `make build` | Build `build/main` with version metadata |
 | `make test` | Run tests with the race detector |
 | `make test-integration` | Run the `integration`-tagged tests against a throwaway MySQL 8.4 container (Podman socket by default, or `DOCKER_HOST`) |
+| `make coverage` | Run the tests with a coverage profile (`coverage.out`, generated `docs` excluded) and print the total; `TAGS=integration` adds the MySQL tests, as CI does |
 | `make check` | Non-mutating gofmt, vet and module tidiness checks |
 | `make fmt` | Format code and tidy modules |
 | `make lint` | Run golangci-lint |
@@ -470,11 +472,15 @@ The Deployment runs **one replica with `strategy: Recreate`**, because Telegram 
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests | `make check` + golangci-lint, race tests with coverage, govulncheck, swagger drift and build, Docker build (no push) |
+| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests | `make check` + golangci-lint, race tests, MySQL integration tests with coverage, coverage badge (on `main`), govulncheck, swagger drift and build, Docker build (no push) |
 | [`release.yml`](.github/workflows/release.yml) | tag `v*.*.*` | GoReleaser GitHub release (`linux/amd64` binary, checksums, changelog), build provenance attestation |
 | [`docker.yml`](.github/workflows/docker.yml) | tag `v*.*.*`, manual | `linux/amd64` image to `ghcr.io/<owner>/<repo>` with SBOM and provenance |
 | [`codeql.yml`](.github/workflows/codeql.yml) | push to `main`, pull requests, weekly | CodeQL analysis for Go |
 | [`dependabot.yml`](.github/dependabot.yml) | weekly | Go modules, GitHub Actions and Docker base image updates |
+
+### Test coverage
+
+The coverage badge is refreshed by CI on every push to `main`. The Integration job runs the unit and integration tests together with a coverage profile, and the `coverage-badge` job publishes `coverage.json` to the orphan `badges` branch, which the badge reads through shields.io. The figure excludes the generated `docs` package; `make coverage TAGS=integration` reproduces it locally. Each CI run also keeps `coverage.out` as an artifact for 14 days: `go tool cover -html=coverage.out` shows it line by line.
 
 Cut a release from a `main` commit whose CI run passed; the release workflow does not run the tests again:
 

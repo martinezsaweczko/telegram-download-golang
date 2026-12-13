@@ -58,6 +58,7 @@ Use the Go version from `go.mod` and `.go-version` (1.27.5). If your version man
 | `make run` / `make build` | Run the API on `0.0.0.0:8080` / build `build/main` |
 | `make test` | `go test -race -count=1 ./...`, no network or containers |
 | `make test-integration` | Tests tagged `integration` against a MySQL 8.4 container (Podman socket when usable, else testcontainers' own detection) |
+| `make coverage` | Tests with a coverage profile (`coverage.out`, `docs` excluded); `TAGS=integration` adds the MySQL tests, as CI does for the README badge |
 | `make check` | gofmt check, `go vet`, `go mod tidy -diff` (non-mutating) |
 | `make fmt` | `gofmt -w .` and `go mod tidy` (mutating) |
 | `make lint` | golangci-lint (binary, else pinned `go run`) |

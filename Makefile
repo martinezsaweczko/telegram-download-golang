@@ -22,7 +22,26 @@ FORCE ?= 0
 # Container engine for image builds: podman (default) or docker.
 CONTAINER_ENGINE ?= podman
 
-.PHONY: all build run test test-integration check fmt lint release-check vulncheck swagger docker-build clean clean-swagger keys clean-keys
+# Coverage profile written by `make coverage`, and the paths left out of it
+# (the generated swagger package).
+COVERAGE_PROFILE := coverage.out
+COVERAGE_EXCLUDE := /docs/
+
+# Build tags for `make coverage`. CI sets TAGS=integration so the figure
+# includes the MySQL tests.
+TAGS ?=
+
+# With DOCKER_HOST unset, a rootless Podman socket in $XDG_RUNTIME_DIR, and no
+# Docker socket this user can use, point DOCKER_HOST at Podman and disable Ryuk
+# (unreliable on rootless Podman; the tests remove their own container).
+# Otherwise testcontainers' own detection applies.
+USE_PODMAN = podman_sock="$${XDG_RUNTIME_DIR:+$${XDG_RUNTIME_DIR}/podman/podman.sock}"; \
+	if [ -z "$${DOCKER_HOST:-}" ] && [ -n "$$podman_sock" ] && [ -S "$$podman_sock" ] && [ ! -w /var/run/docker.sock ]; then \
+		export DOCKER_HOST="unix://$$podman_sock" TESTCONTAINERS_RYUK_DISABLED=true; \
+		echo "Using Podman at $$DOCKER_HOST (Ryuk disabled)"; \
+	fi
+
+.PHONY: all build run test test-integration coverage coverage-total check fmt lint release-check vulncheck swagger docker-build clean clean-swagger keys clean-keys
 
 all: check test build
 
@@ -38,18 +57,26 @@ run: build
 test:
 	go test -race -count=1 ./...
 
-## test-integration: run the integration-tagged tests against a MySQL 8.4 container.
-## With DOCKER_HOST unset, a rootless Podman socket in $XDG_RUNTIME_DIR, and no
-## Docker socket this user can use, it points DOCKER_HOST at Podman and disables
-## Ryuk (unreliable on rootless Podman; the tests remove their own container).
-## Otherwise testcontainers' own detection applies.
+## test-integration: run the integration-tagged tests against a MySQL 8.4
+## container (rootless Podman when usable, see USE_PODMAN)
 test-integration:
-	@podman_sock="$${XDG_RUNTIME_DIR:+$${XDG_RUNTIME_DIR}/podman/podman.sock}"; \
-	if [ -z "$${DOCKER_HOST:-}" ] && [ -n "$$podman_sock" ] && [ -S "$$podman_sock" ] && [ ! -w /var/run/docker.sock ]; then \
-		export DOCKER_HOST="unix://$$podman_sock" TESTCONTAINERS_RYUK_DISABLED=true; \
-		echo "Using Podman at $$DOCKER_HOST (Ryuk disabled)"; \
-	fi; \
+	@$(USE_PODMAN); \
 	go test -race -count=1 -tags integration ./...
+
+## coverage: run the tests with the race detector and write coverage.out
+## without the generated docs package; prints the total. `make coverage
+## TAGS=integration` adds the MySQL tests, as CI does for the README badge.
+coverage:
+	@$(USE_PODMAN); \
+	go test -race -count=1 $(if $(TAGS),-tags $(TAGS)) -covermode=atomic -coverprofile=$(COVERAGE_PROFILE).tmp ./...
+	@grep -v '$(COVERAGE_EXCLUDE)' $(COVERAGE_PROFILE).tmp > $(COVERAGE_PROFILE)
+	@rm -f $(COVERAGE_PROFILE).tmp
+	@go tool cover -func=$(COVERAGE_PROFILE) | tail -n 1
+
+## coverage-total: print the total of coverage.out as a bare number (run
+## `make coverage` first). CI uses it for the badge.
+coverage-total:
+	@go tool cover -func=$(COVERAGE_PROFILE) | awk '/^total:/ { sub(/%/, "", $$NF); print $$NF }'
 
 ## check: non-mutating checks (formatting, vet, module tidiness)
 check:
