@@ -471,12 +471,12 @@ The Deployment runs **one replica with `strategy: Recreate`**, because Telegram 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
 | [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests | `make check` + golangci-lint, race tests with coverage, govulncheck, swagger drift and build, Docker build (no push) |
-| [`release.yml`](.github/workflows/release.yml) | tag `v*.*.*` | tests, GoReleaser GitHub release (binaries, checksums, changelog), build provenance attestation |
+| [`release.yml`](.github/workflows/release.yml) | tag `v*.*.*` | GoReleaser GitHub release (binaries, checksums, changelog), build provenance attestation |
 | [`docker.yml`](.github/workflows/docker.yml) | tag `v*.*.*`, manual | multi-arch (`linux/amd64`, `linux/arm64`) image to `ghcr.io/<owner>/<repo>` with SBOM and provenance |
 | [`codeql.yml`](.github/workflows/codeql.yml) | push to `main`, pull requests, weekly | CodeQL analysis for Go |
 | [`dependabot.yml`](.github/dependabot.yml) | weekly | Go modules, GitHub Actions and Docker base image updates |
 
-Cut a release from `main`:
+Cut a release from a `main` commit whose CI run passed; the release workflow does not run the tests again:
 
 ```bash
 git tag v1.2.3
