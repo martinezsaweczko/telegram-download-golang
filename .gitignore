@@ -52,3 +52,6 @@ deploy/kubernetes/**/*secret*.yaml
 deploy/kubernetes/**/*secret*.yml
 !deploy/kubernetes/secret.example.yaml
 deploy/kubernetes/secrets/
+
+# GoReleaser output
+dist/
