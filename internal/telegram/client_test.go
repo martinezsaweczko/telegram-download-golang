@@ -48,6 +48,10 @@ func (s *lockedStore) Store(_ context.Context, data []byte) error {
 // startCluster runs an in-process MTProto server on loopback (gotd's
 // tgtest), so the client is exercised end to end without contacting
 // Telegram. setup registers the RPC handlers of the DC.
+//
+// Tests that use it must not run in parallel: under load (coverage, the
+// integration tests, other packages) concurrent MTProto key exchanges
+// starved each other and Start missed its one-minute deadline.
 func startCluster(t *testing.T, setup func(d *tgtest.Dispatcher)) *cluster.Cluster {
 	t.Helper()
 	c := cluster.NewCluster(cluster.Options{Protocol: transport.Intermediate})
@@ -120,7 +124,6 @@ func newClusterClientWith(t *testing.T, c *cluster.Cluster, store SessionStore, 
 // The first sign in gets FLOOD_WAIT_1: the Waiter must be running to wait
 // it out and retry, and its callback must report the wait.
 func TestClientLifecycleAndLogin(t *testing.T) {
-	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs an in-process MTProto server")
 	}
@@ -201,7 +204,6 @@ func TestClientLifecycleAndLogin(t *testing.T) {
 // is returned through the real Waiter, not waited out, and still maps to
 // the typed error with its duration.
 func TestClientLongFloodWaitIsTyped(t *testing.T) {
-	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs an in-process MTProto server")
 	}
@@ -238,7 +240,6 @@ func TestClientLongFloodWaitIsTyped(t *testing.T) {
 }
 
 func TestClientStopEndsTheClient(t *testing.T) {
-	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs an in-process MTProto server")
 	}
@@ -261,7 +262,6 @@ func TestClientStopEndsTheClient(t *testing.T) {
 }
 
 func TestClientStartFailsWithinItsContext(t *testing.T) {
-	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs an in-process MTProto server")
 	}
