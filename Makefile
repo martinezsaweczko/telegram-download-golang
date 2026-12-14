@@ -13,7 +13,7 @@ GOLANGCI_LINT_VERSION ?= v2.15.0
 GORELEASER_VERSION ?= v2.18.3
 
 # govulncheck version used when the binary is not installed.
-# Keep in line with GOVULNCHECK_VERSION in .github/workflows/ci.yml.
+# Keep in line with GOVULNCHECK_VERSION in .github/workflows/ci.yml and vulncheck.yml.
 GOVULNCHECK_VERSION ?= v1.9.0
 
 # Set FORCE=1 to overwrite existing signing keys with `make keys`.

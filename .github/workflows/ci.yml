@@ -15,6 +15,7 @@ concurrency:
 env:
   # Keep in line with GOLANGCI_LINT_VERSION in the Makefile.
   GOLANGCI_LINT_VERSION: v2.15.0
+  # Keep in line with GOVULNCHECK_VERSION in the Makefile and vulncheck.yml.
   GOVULNCHECK_VERSION: v1.9.0
   SWAG_VERSION: v1.16.4
 
