@@ -127,11 +127,12 @@ Anyone who can reach the listen address then controls the Telegram account throu
 
 These live in GitHub settings, not in the code.
 
-- [ ] **Branch protection or a ruleset on `main`**: require pull requests and the CI checks `Lint`, `Test`, `Vulnerability scan`, `Verify generated files and build`, `Docker build` and `Analyze (Go)`.
-- [ ] **Leave the `badges` branch unprotected**: CI force-pushes the coverage badge to it, so a ruleset on all branches must exclude it. See [Test coverage](#test-coverage).
+- [ ] **Branch protection or a ruleset on `main`**: require pull requests and the CI checks `Lint`, `Test`, `Integration`, `Vulnerability scan`, `Verify generated files and build`, `Docker build` and `Analyze (Go)`; block force pushes and deletion.
+- [ ] **Protect the `badges` branch from deletion only**: CI force-pushes the coverage badge to it with `GITHUB_TOKEN`, so a ruleset that blocks force pushes or requires pull requests on it, including one on all branches, breaks the badge. See [Test coverage](#test-coverage).
 - [ ] **GHCR package visibility** (Packages > package settings) after the first image is published.
 - [ ] **Private vulnerability reporting** (Settings > Security), used by [`SECURITY.md`](SECURITY.md).
 - [ ] **Dependabot alerts and security updates** (Settings > Security).
+- [ ] **Secret scanning and push protection** (Settings > Security).
 - [ ] **Actions workflow permissions** (Settings > Actions > General): keep the default `GITHUB_TOKEN` read-only; workflows request the write scopes they need.
 
 ## Configuration
@@ -476,6 +477,7 @@ The Deployment runs **one replica with `strategy: Recreate`**, because Telegram 
 | [`release.yml`](.github/workflows/release.yml) | tag `v*.*.*` | GoReleaser GitHub release (`linux/amd64` binary, checksums, changelog), build provenance attestation |
 | [`docker.yml`](.github/workflows/docker.yml) | tag `v*.*.*`, manual | `linux/amd64` image to `ghcr.io/<owner>/<repo>` with SBOM and provenance |
 | [`codeql.yml`](.github/workflows/codeql.yml) | push to `main`, pull requests, weekly | CodeQL analysis for Go |
+| [`vulncheck.yml`](.github/workflows/vulncheck.yml) | weekly, manual | govulncheck on `main`, so new advisories show up without a commit |
 | [`dependabot.yml`](.github/dependabot.yml) | weekly | Go modules, GitHub Actions and Docker base image updates |
 
 ### Test coverage
