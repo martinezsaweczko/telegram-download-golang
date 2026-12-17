@@ -58,7 +58,11 @@ func testConfig(t *testing.T) *config.Config {
 // response headers.
 func get(t *testing.T, url string) (int, http.Header) {
 	t.Helper()
-	client := &http.Client{Timeout: 2 * time.Second}
+	// Redirects are returned, not followed, so tests see the redirect itself.
+	client := &http.Client{
+		Timeout:       2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Get(url)
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
@@ -271,21 +275,28 @@ func TestRunServesMetricsOnItsOwnListener(t *testing.T) {
 	metrics := "http://" + metricsSrv.Addr().String()
 
 	tests := []struct {
-		name, url  string
-		wantStatus int
+		name, url    string
+		wantStatus   int
+		wantLocation string
 	}{
-		{"metrics on the metrics listener", metrics + "/metrics", http.StatusTeapot},
-		{"no metrics on the API listener", api + "/metrics", http.StatusNotFound},
-		{"API still on the API listener", api + "/livez", http.StatusOK},
-		{"no probe on the metrics listener", metrics + "/livez", http.StatusNotFound},
-		{"no API route on the metrics listener", metrics + "/api/v1/version", http.StatusNotFound},
-		{"no Telegram route on the metrics listener", metrics + "/api/v1/telegram/status", http.StatusNotFound},
-		{"no swagger on the metrics listener", metrics + "/swagger/index.html", http.StatusNotFound},
+		{"metrics on the metrics listener", metrics + "/metrics", http.StatusTeapot, ""},
+		{"no metrics on the API listener", api + "/metrics", http.StatusNotFound, ""},
+		{"API still on the API listener", api + "/livez", http.StatusOK, ""},
+		{"no probe on the metrics listener", metrics + "/livez", http.StatusNotFound, ""},
+		{"no API route on the metrics listener", metrics + "/api/v1/version", http.StatusNotFound, ""},
+		{"no Telegram route on the metrics listener", metrics + "/api/v1/telegram/status", http.StatusNotFound, ""},
+		{"no swagger on the metrics listener", metrics + "/swagger/index.html", http.StatusNotFound, ""},
+		{"root redirects to swagger on the API listener", api + "/", http.StatusFound, "/swagger/index.html"},
+		{"no root redirect on the metrics listener", metrics + "/", http.StatusNotFound, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if status, _ := get(t, tt.url); status != tt.wantStatus {
+			status, header := get(t, tt.url)
+			if status != tt.wantStatus {
 				t.Errorf("GET %s = %d, want %d", tt.url, status, tt.wantStatus)
+			}
+			if got := header.Get("Location"); got != tt.wantLocation {
+				t.Errorf("GET %s Location = %q, want %q", tt.url, got, tt.wantLocation)
 			}
 		})
 	}

@@ -144,17 +144,16 @@ type CatalogFactory func(lock InstanceLock, client TelegramClient, login *servic
 
 // Handlers groups the HTTP handlers registered by the application.
 type Handlers struct {
-	metricsHandler            *handlers.MetricsHandler
-	versionHandler            *handlers.VersionHandler
-	swaggerHandler            *handlers.SwaggerHandler
-	tokenHandler              *handlers.TokenHandler
-	healthHandler             *handlers.HealthHandler
-	dummyBusinessLogicHandler *handlers.DummyBusinessLogicHandler
-	telegramHandler           *handlers.TelegramHandler
-	channelsHandler           *handlers.ChannelsHandler
-	jobsHandler               *handlers.JobsHandler
-	documentsHandler          *handlers.DocumentsHandler
-	watchHandler              *handlers.WatchHandler
+	metricsHandler   *handlers.MetricsHandler
+	versionHandler   *handlers.VersionHandler
+	swaggerHandler   *handlers.SwaggerHandler
+	tokenHandler     *handlers.TokenHandler
+	healthHandler    *handlers.HealthHandler
+	telegramHandler  *handlers.TelegramHandler
+	channelsHandler  *handlers.ChannelsHandler
+	jobsHandler      *handlers.JobsHandler
+	documentsHandler *handlers.DocumentsHandler
+	watchHandler     *handlers.WatchHandler
 }
 
 // App wires configuration, logging, observability and HTTP handlers onto a

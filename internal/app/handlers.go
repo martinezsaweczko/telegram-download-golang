@@ -49,14 +49,6 @@ func (app *App) initHandlers() error {
 		Ready:    app.Ready,
 	}).NewHealthHandler()
 
-	// Initialize dummy business logic handler
-	app.handlers.dummyBusinessLogicHandler = (&handlers.DummyBusinessLogicHandlerConfig{
-		Log:           app.log,
-		Observability: app.observability,
-		Cfg:           app.config,
-		BasePath:      app.basePath,
-	}).NewDummyBusinessLogicHandler()
-
 	// The Telegram login and status endpoints drive the login service.
 	app.handlers.telegramHandler = (&handlers.TelegramHandlerConfig{
 		Log:      app.log,
@@ -191,8 +183,7 @@ func (app *App) registerRoutes() error {
 		app.handlers.tokenHandler.RegisterRoutes(app.server)
 	}
 
-	// Protected routes add the authorization middleware on top of the global chain
-	app.handlers.dummyBusinessLogicHandler.RegisterRoutes(app.server, authorizationMiddleware)
+	// Protected routes add the authorization middleware on top of the global chain.
 	// A token gives access to the Telegram account: every route needs it.
 	app.handlers.telegramHandler.RegisterRoutes(app.server, authorizationMiddleware)
 	if app.handlers.channelsHandler != nil {

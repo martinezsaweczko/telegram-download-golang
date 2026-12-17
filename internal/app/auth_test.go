@@ -76,7 +76,7 @@ const authDisabledWarning = "Authentication disabled"
 
 func TestProtectedRoutesFollowAuthSetting(t *testing.T) {
 	routes := []string{
-		"/api/v1/dummyBusinessLogic", "/api/v1/telegram/status", "/api/v1/telegram/dialogs",
+		"/api/v1/telegram/status", "/api/v1/telegram/dialogs",
 		"/api/v1/channels", "/api/v1/jobs", "/api/v1/documents",
 	}
 	tests := []struct {
