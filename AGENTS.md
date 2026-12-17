@@ -192,6 +192,7 @@ The template's write timeout is 10s. Endpoints that start Telegram work return `
 
 - Exactly one replica with `strategy: Recreate`. Never force-delete the pod while its node may still run it: on node failure only the MySQL lock prevents a second instance.
 - With `-auth-disabled`, the NetworkPolicies and RBAC are the only access control: keep the namespace `default-deny-all`, ingress only from pods labelled `telegram-download.martinezsaweczko/client: "true"`, and restrict pod create, exec, attach and port-forward to admins. Egress is DNS, MySQL and Telegram's published CIDRs on TCP 443 only (from core.telegram.org/resources/cidr.txt, 2026-12-08).
+- Owner's homelab deployment (decision of 2026-12-14, in the `k8s-homelab-gitops` repository): the API runs with `-auth-disabled` behind the **internal** gateway at `telegramdownloader.martinez-saweczko.es`, so anyone on the LAN controls the account. Ingress to port 8080 comes only from that gateway's Envoy pods, never the public gateway's. MySQL is reached at `mysql.martinez-saweczko.es` with `tls=skip-verify`, as the in-cluster MySQL has only its self-signed certificate. The deploy/kubernetes base keeps the stricter client-label default.
 - Secrets are mounted as files (0400), never env, except `api_id`, which has no file setting. Docs must read secret values with `read -rs`, never as literals.
 - Base images are pinned by digest with the tag kept for Dependabot; deploy the app image by digest.
 - Never log phone numbers, message text, session bytes, codes, passwords or `api_hash`.
