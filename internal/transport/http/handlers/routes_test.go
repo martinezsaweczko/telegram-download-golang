@@ -1,18 +1,13 @@
 package handlers_test
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-
 	"github.com/martinezsaweczko/telegram-download-golang/internal/config"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/model"
-	"github.com/martinezsaweczko/telegram-download-golang/internal/observability"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/handlers"
 	"github.com/martinezsaweczko/telegram-download-golang/internal/transport/http/middleware"
 )
@@ -87,33 +82,31 @@ func TestSwaggerHandlerServesUnderPrefix(t *testing.T) {
 	}
 }
 
-func TestDummyBusinessLogicHandlerTracesWork(t *testing.T) {
-	recorder := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
-
-	h := (&handlers.DummyBusinessLogicHandlerConfig{
-		Log:           discardLogger(),
-		Observability: &observability.ObservabilityInst{Trace: tp},
-		BasePath:      testBasePath,
-	}).NewDummyBusinessLogicHandler()
+func TestSwaggerHandlerRedirectsRoot(t *testing.T) {
+	h := (&handlers.SwaggerHandlerConfig{Log: discardLogger()}).NewSwaggerHandler()
 	router := newTestRouter()
-	h.RegisterRoutes(router, markHeader)
+	h.RegisterRoutes(router, staticHandler("swagger"))
 
-	rec := serve(router, http.MethodGet, testBasePath+"/dummyBusinessLogic")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
+	tests := []struct {
+		name, method, path string
+		wantStatus         int
+		wantLocation       string
+	}{
+		{"root redirects to the Swagger UI", http.MethodGet, "/", http.StatusFound, handlers.SwaggerIndexPath},
+		{"HEAD on root redirects too", http.MethodHead, "/", http.StatusFound, handlers.SwaggerIndexPath},
+		{"only the exact root path", http.MethodGet, "/unknown", http.StatusNotFound, ""},
+		{"POST on root is not allowed", http.MethodPost, "/", http.StatusMethodNotAllowed, ""},
 	}
-	if rec.Header().Get("X-Wrapped") != "yes" {
-		t.Error("route was not wrapped by the given middleware")
-	}
-	var body model.OKResponse
-	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil || body.Status != "ok" {
-		t.Errorf("body = %+v (decode err %v), want status ok", body, err)
-	}
-	spans := recorder.Ended()
-	if len(spans) != 1 || spans[0].Name() != "dummyBusinessLogic" {
-		t.Errorf("ended spans = %v, want one dummyBusinessLogic span", spans)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := serve(router, tt.method, tt.path)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("%s %s = %d, want %d", tt.method, tt.path, rec.Code, tt.wantStatus)
+			}
+			if got := rec.Header().Get("Location"); got != tt.wantLocation {
+				t.Errorf("Location = %q, want %q", got, tt.wantLocation)
+			}
+		})
 	}
 }
 

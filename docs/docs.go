@@ -560,40 +560,6 @@ const docTemplate = `{
                 }
             }
         },
-        "/dummyBusinessLogic": {
-            "get": {
-                "security": [
-                    {
-                        "Bearer": []
-                    }
-                ],
-                "description": "Dummy business logic endpoint for testing purposes",
-                "consumes": [
-                    "application/json"
-                ],
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "dummy"
-                ],
-                "summary": "Dummy business logic endpoint",
-                "responses": {
-                    "200": {
-                        "description": "OK",
-                        "schema": {
-                            "$ref": "#/definitions/model.OKResponse"
-                        }
-                    },
-                    "500": {
-                        "description": "Internal Server Error",
-                        "schema": {
-                            "$ref": "#/definitions/model.HTTPError"
-                        }
-                    }
-                }
-            }
-        },
         "/health": {
             "get": {
                 "description": "Get health status of the application",
@@ -1557,14 +1523,6 @@ const docTemplate = `{
                 "next_cursor": {
                     "description": "NextCursor, when present, is the cursor of the next page.",
                     "type": "integer"
-                }
-            }
-        },
-        "model.OKResponse": {
-            "type": "object",
-            "properties": {
-                "status": {
-                    "type": "string"
                 }
             }
         },

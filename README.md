@@ -255,7 +255,6 @@ On startup the service checks the root ID, returns interrupted downloads to the 
 | GET | `/readyz` | none | Readiness probe; `503` until the server is ready. It does not depend on the Telegram login, so a logged-out service still accepts one |
 | GET | `/api/v1/health` | none | Health status with timestamp |
 | GET | `/api/v1/version` | none | Build version, time and app name |
-| GET | `/api/v1/dummyBusinessLogic` | Bearer JWT¹ | Example protected endpoint, to be replaced |
 | GET | `/api/v1/telegram/status` | Bearer JWT¹ | Login state, failure reason, connection state, frozen flag, retry-after and the authorized user's ID and username. Never the phone, code, code hash or password |
 | POST | `/api/v1/telegram/login/code` | Bearer JWT¹ | Request a login code (no body). `202` with the status; `409` while a step runs, when authorized, or when the account is frozen; `429` with `Retry-After` when too soon or over a cap |
 | POST | `/api/v1/telegram/login/code/submit` | Bearer JWT¹ | Body `{"code":"12345"}` (4 to 8 digits). `202` with the status; `400` on a malformed body; `409` when no code is pending |
@@ -276,6 +275,7 @@ On startup the service checks the root ID, returns interrupted downloads to the 
 | POST | `/api/v1/token` | none | **Development only**, exists only with `-jwt-dev-token-endpoint` |
 | GET | `/metrics` | none | Prometheus metrics (path set by `-metrics-path`), on the **metrics port** (`-metrics-port`, 9090), not the API port; on the API port only with `-metrics-port 0` |
 | GET | `/swagger/` | none | Swagger UI (`/swagger/index.html`) |
+| GET | `/` | none | `302` redirect to the Swagger UI; only the exact root path |
 
 ¹ None with `-auth-disabled`: see [Running without authentication](#running-without-authentication).
 
