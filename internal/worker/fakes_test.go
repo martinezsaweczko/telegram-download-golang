@@ -371,6 +371,10 @@ func (f *fakeFiles) Exists(_ context.Context, path string) (bool, error) {
 	return ok, nil
 }
 
+func (f *fakeFiles) EnsureMeta(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
 func (f *fakeFiles) CleanStaleTemps(context.Context) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

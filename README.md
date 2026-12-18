@@ -228,7 +228,15 @@ MySQL, the session key and the Telegram credentials are required: the service re
 
 ## Storage and retention
 
-Downloads go to `-storage-root`, the CephFS mount in production. Each file is stored as `<channel_id>/<message_id>-<document_id>.<ext>`, built from IDs only; the extension comes from the MIME type, or from the original name when that extension is one the MIME table uses (`pdf`, `epub`, `djvu`, ...), and is `bin` otherwise. The original name is kept only in MySQL. Files are written to `.tmp/` on the same mount, fsynced, checked against the document size and their SHA-256, and only then renamed into place, so readers never see a partial file.
+Downloads go to `-storage-root`, the CephFS mount in production. Each file is stored as `<channel_id>/<message_id>-<document_id>.<ext>`, built from IDs only; the extension comes from the MIME type, or from the original name when that extension is one the MIME table uses (`pdf`, `epub`, `djvu`, ...), and is `bin` otherwise. The original name is kept in MySQL and in the file's sidecar. Files are written to `.tmp/` on the same mount, fsynced, checked against the document size and their SHA-256, and only then renamed into place, so readers never see a partial file.
+
+Next to each file is its sidecar, `<channel_id>/<message_id>-<document_id>.<ext>.meta.json`, for apps that read the storage (read-only) and have no access to MySQL:
+
+```json
+{"version":1,"original_file_name":"The Economist 12, Dec 2026.pdf"}
+```
+
+The sidecar is written atomically just before its file is renamed into place, so a reader that sees the file finds its name, and it is deleted with the file (eviction, skipped or failed documents). The startup reconcile writes the sidecars that are missing, as for files stored before sidecars existed. `original_file_name` is the untrusted name from Telegram, as valid UTF-8 and at most 1024 characters: treat it as data. The format only gains fields, and `version` changes if one ever changes meaning.
 
 **Marker file:** the root must contain `.telegram-download-golang-root`. Without it the service refuses to start, so nothing is ever written into the empty directory under a mount that failed. The marker holds a random root ID, also recorded in MySQL (`storage_roots`); a marker whose ID differs from the recorded one, such as another storage mounted in place or a database pointed at another storage, is refused before anything is reconciled or deleted. On the first start with a new, empty storage, set `-storage-init-root` once: it refuses a root that holds anything but the marker, creates the marker, and records its ID when MySQL has none yet. Then turn it off.
 

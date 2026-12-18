@@ -324,7 +324,7 @@ func TestDocumentEvictionQueries(t *testing.T) {
 	if want := []int64{ids[2], ids[0], ids[3]}; !reflect.DeepEqual(docIDs(got), want) {
 		t.Errorf("ListOldestDone() = %v, want %v", docIDs(got), want)
 	}
-	if got[0].SizeBytes != 300 || got[0].StoredPath != "path" {
+	if got[0].SizeBytes != 300 || got[0].StoredPath != "path" || got[0].OriginalFileName != "../name xxx.pdf" {
 		t.Errorf("first = %+v", got[0])
 	}
 	got, err = s.ListOldestDone(ctx, 2, ids[2])
