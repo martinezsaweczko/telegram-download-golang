@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -245,6 +246,9 @@ func TestDeleteFinal(t *testing.T) {
 	if ok, _ := s.Exists(t.Context(), stored.Path); ok {
 		t.Error("DeleteFinal() left the file")
 	}
+	if _, err := os.Lstat(filepath.Join(dir, stored.Path+MetaSuffix)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("DeleteFinal() left the sidecar (%v)", err)
+	}
 	if err := s.DeleteFinal(t.Context(), sp); err != nil {
 		t.Errorf("DeleteFinal() of a missing file error = %v", err)
 	}
@@ -297,7 +301,7 @@ func TestSaveWritesAtomically(t *testing.T) {
 	if err != nil || !bytes.Equal(content, data) {
 		t.Fatalf("stored content differs (%v)", err)
 	}
-	if want := []string{MarkerName, ".tmp/", "1001/", "1001/42-777.pdf"}; !slices.Equal(tree(t, dir), want) {
+	if want := []string{MarkerName, ".tmp/", "1001/", "1001/42-777.pdf", "1001/42-777.pdf.meta.json"}; !slices.Equal(tree(t, dir), want) {
 		t.Errorf("root = %v, want %v", tree(t, dir), want)
 	}
 	if ok, err := s.Exists(t.Context(), got.Path); !ok || err != nil {
@@ -443,6 +447,7 @@ func TestDeleteOnlyStoredPaths(t *testing.T) {
 		"", "../x", "/etc/passwd", MarkerName, ".tmp", ".tmp/" + tempPrefix + "0123456789abcdef.part",
 		"1001", "1001/../" + MarkerName, "1001/42-777.pdf/..", "1001\\42-777.pdf", "1001/42-777.pdf\x00",
 		"1001/42-777.PDF", "1001/42-777.verylongextension", "./1001/42-777.pdf", "1001//42-777.pdf",
+		"1001/42-777.pdf" + MetaSuffix,
 	} {
 		if err := s.Delete(ctx, p); !errors.Is(err, ErrInvalidPath) {
 			t.Errorf("Delete(%q) error = %v, want ErrInvalidPath", p, err)
@@ -537,5 +542,134 @@ func TestStatfsUsage(t *testing.T) {
 	}
 	if u.CapacityBytes() <= 0 || u.UsedBytes < 0 || u.AvailableBytes < 0 {
 		t.Errorf("statfsUsage() = %+v", u)
+	}
+}
+
+// readMeta decodes the sidecar of a stored path.
+func readMeta(t *testing.T, dir, path string) fileMeta {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, path+MetaSuffix))
+	if err != nil {
+		t.Fatalf("reading the sidecar: %v", err)
+	}
+	var m fileMeta
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("decoding the sidecar %q: %v", b, err)
+	}
+	return m
+}
+
+func TestSaveWritesTheSidecar(t *testing.T) {
+	long := strings.Repeat("é", maxMetaName+10)
+	tests := []struct {
+		name, original, want string
+	}{
+		{name: "plain", original: "The Economist 12, Dec 2026.pdf", want: "The Economist 12, Dec 2026.pdf"},
+		{name: "empty", original: "", want: ""},
+		{name: "path and markup", original: `../"x"</script>.pdf`, want: `../"x"</script>.pdf`},
+		{name: "control characters", original: "a\nb\x00c", want: "a\nb\x00c"},
+		{name: "invalid UTF-8", original: "a\xffb", want: "a\uFFFDb"},
+		{name: "too long", original: long, want: strings.Repeat("é", maxMetaName)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := newRoot(t)
+			s := openStore(t, dir, 0, plenty)
+			data := []byte("pdf")
+			sp := spec(len(data))
+			sp.OriginalName = tt.original
+			stored, err := s.Save(t.Context(), sp, writeAll(data))
+			if err != nil {
+				t.Fatalf("Save() error = %v", err)
+			}
+			if got := readMeta(t, dir, stored.Path); got != (fileMeta{Version: 1, OriginalFileName: tt.want}) {
+				t.Errorf("sidecar = %+v, want the name %q", got, tt.want)
+			}
+			fi, err := os.Stat(filepath.Join(dir, stored.Path+MetaSuffix))
+			if err != nil || fi.Mode().Perm() != fileMode {
+				t.Errorf("sidecar mode = %v (%v), want %v", fi.Mode().Perm(), err, fileMode)
+			}
+		})
+	}
+}
+
+func TestSaveRenameFailureRemovesTheSidecar(t *testing.T) {
+	dir := newRoot(t)
+	s := openStore(t, dir, 0, plenty)
+	// A non-empty directory where the file goes: the rename fails.
+	mkdir(t, filepath.Join(dir, "1001"))
+	mkdir(t, filepath.Join(dir, "1001", "42-777.pdf"))
+	writeFile(t, filepath.Join(dir, "1001", "42-777.pdf", "x"))
+	data := []byte("pdf")
+	if _, err := s.Save(t.Context(), spec(len(data)), writeAll(data)); err == nil {
+		t.Fatal("Save() error = nil")
+	}
+	if want := []string{MarkerName, ".tmp/", "1001/", "1001/42-777.pdf/", "1001/42-777.pdf/x"}; !slices.Equal(tree(t, dir), want) {
+		t.Errorf("root = %v, want %v", tree(t, dir), want)
+	}
+}
+
+func TestDeleteRemovesTheSidecar(t *testing.T) {
+	dir := newRoot(t)
+	s := openStore(t, dir, 0, plenty)
+	ctx := t.Context()
+	data := []byte("abc")
+	stored, err := s.Save(ctx, spec(len(data)), writeAll(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, stored.Path); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+	if want := []string{MarkerName, ".tmp/", "1001/"}; !slices.Equal(tree(t, dir), want) {
+		t.Errorf("root = %v, want %v", tree(t, dir), want)
+	}
+
+	// A sidecar left without its file goes too.
+	writeFile(t, filepath.Join(dir, stored.Path+MetaSuffix))
+	if err := s.Delete(ctx, stored.Path); err != nil {
+		t.Fatalf("Delete() of a lone sidecar error = %v", err)
+	}
+	if want := []string{MarkerName, ".tmp/", "1001/"}; !slices.Equal(tree(t, dir), want) {
+		t.Errorf("root = %v, want %v", tree(t, dir), want)
+	}
+
+	// Anything but a regular file in the sidecar's place is not ours.
+	mkdir(t, filepath.Join(dir, stored.Path+MetaSuffix))
+	if err := s.Delete(ctx, stored.Path); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("Delete() with a directory as sidecar error = %v, want ErrInvalidPath", err)
+	}
+}
+
+func TestEnsureMeta(t *testing.T) {
+	dir := newRoot(t)
+	s := openStore(t, dir, 0, plenty)
+	ctx := t.Context()
+	// A file stored before sidecars existed.
+	mkdir(t, filepath.Join(dir, "1001"))
+	writeFile(t, filepath.Join(dir, "1001", "42-777.pdf"))
+
+	wrote, err := s.EnsureMeta(ctx, "1001/42-777.pdf", "Newsweek 18, Dec 2026.pdf")
+	if err != nil || !wrote {
+		t.Fatalf("EnsureMeta() = %v, %v; want true", wrote, err)
+	}
+	if got := readMeta(t, dir, "1001/42-777.pdf"); got.OriginalFileName != "Newsweek 18, Dec 2026.pdf" {
+		t.Errorf("sidecar = %+v", got)
+	}
+	// An existing sidecar is kept.
+	wrote, err = s.EnsureMeta(ctx, "1001/42-777.pdf", "Other.pdf")
+	if err != nil || wrote {
+		t.Errorf("second EnsureMeta() = %v, %v; want false", wrote, err)
+	}
+	if got := readMeta(t, dir, "1001/42-777.pdf"); got.OriginalFileName != "Newsweek 18, Dec 2026.pdf" {
+		t.Errorf("sidecar overwritten: %+v", got)
+	}
+	for _, p := range []string{"", "../x", MarkerName, "1001/42-777.pdf" + MetaSuffix} {
+		if _, err := s.EnsureMeta(ctx, p, "x"); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("EnsureMeta(%q) error = %v, want ErrInvalidPath", p, err)
+		}
+	}
+	if want := []string{MarkerName, ".tmp/", "1001/", "1001/42-777.pdf", "1001/42-777.pdf.meta.json"}; !slices.Equal(tree(t, dir), want) {
+		t.Errorf("root = %v, want %v", tree(t, dir), want)
 	}
 }

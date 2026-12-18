@@ -54,6 +54,9 @@ type RetentionStore interface {
 	Usage(ctx context.Context) (DiskUsage, error)
 	Delete(ctx context.Context, path string) error
 	Exists(ctx context.Context, path string) (bool, error)
+	// EnsureMeta writes the sidecar of a stored file that lacks one and
+	// reports whether it wrote one.
+	EnsureMeta(ctx context.Context, path, originalName string) (bool, error)
 }
 
 // RetentionDocuments is the part of the document queue retention needs.
@@ -398,7 +401,9 @@ func (r *Retention) failBadPath(ctx context.Context, id int64) error {
 
 // Reconcile marks evicted every done document whose file is missing, as
 // after a crash between deleting a file and recording it, and returns how
-// many it marked. When more than the configured share of done documents,
+// many it marked. It also writes the sidecar of every present file that
+// lacks one (files stored before sidecars existed); a sidecar it cannot
+// write is logged and retried on the next start, never fatal. When more than the configured share of done documents,
 // and more than the configured minimum count, lacks its file, it marks
 // nothing and fails with ErrMassReconcile, unless
 // mass reconciling is allowed: that many missing files point at a wrong or
@@ -409,6 +414,8 @@ func (r *Retention) Reconcile(ctx context.Context) (int, error) {
 		after   int64
 		total   int64
 		missing []int64
+		// sidecars written and failed
+		metaWritten, metaFailed int
 	)
 	for {
 		batch, err := r.docs.ListDoneAfter(ctx, after, r.batch)
@@ -439,8 +446,23 @@ func (r *Retention) Reconcile(ctx context.Context) (int, error) {
 			total++
 			if !ok {
 				missing = append(missing, d.ID)
+				continue
+			}
+			wrote, err := r.store.EnsureMeta(ctx, d.StoredPath, d.OriginalFileName)
+			switch {
+			case err != nil:
+				metaFailed++
+			case wrote:
+				metaWritten++
 			}
 		}
+	}
+	if metaWritten > 0 {
+		r.log.InfoContext(ctx, "Wrote the sidecars of stored files", "files", metaWritten)
+	}
+	if metaFailed > 0 {
+		r.log.WarnContext(ctx, "Could not write the sidecars of some stored files; retrying on the next start",
+			"files", metaFailed, "class", ClassStorageIO)
 	}
 	n := int64(len(missing))
 	if !r.allowMass && n > r.minMissing && n*100 > total*r.maxMissing {

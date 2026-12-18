@@ -37,6 +37,9 @@ type StoredDocument struct {
 	ID         int64
 	StoredPath string
 	SizeBytes  int64
+	// OriginalFileName is the untrusted name from Telegram, for the
+	// file's sidecar.
+	OriginalFileName string
 }
 
 // RequeueParams says when a claimed document becomes eligible again.

@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -15,13 +16,17 @@ import (
 // retentionFake is a file store and document list in memory. Usage is
 // computed from a fixed capacity, the files present and other data.
 type retentionFake struct {
-	mu        sync.Mutex
-	capacity  int64
-	other     int64
-	files     map[string]int64
-	done      []service.StoredDocument // ordered oldest first
-	evicted   []int64
-	failed    []int64
+	mu       sync.Mutex
+	capacity int64
+	other    int64
+	files    map[string]int64
+	done     []service.StoredDocument // ordered oldest first
+	evicted  []int64
+	failed   []int64
+	// metas holds the sidecars written, by path; metaErr fails EnsureMeta
+	// for the paths in it.
+	metas     map[string]string
+	metaErr   map[string]bool
 	deleteErr error
 	// usageCalls counts Usage calls.
 	usageCalls int
@@ -36,7 +41,8 @@ type retentionFake struct {
 }
 
 func newRetentionFake(capacity int64) *retentionFake {
-	return &retentionFake{capacity: capacity, files: map[string]int64{}, invalid: map[string]bool{}}
+	return &retentionFake{capacity: capacity, files: map[string]int64{}, invalid: map[string]bool{},
+		metas: map[string]string{}, metaErr: map[string]bool{}}
 }
 
 func (f *retentionFake) addDone(id int64, path string, size int64, present bool) {
@@ -88,6 +94,19 @@ func (f *retentionFake) Exists(_ context.Context, path string) (bool, error) {
 	}
 	_, ok := f.files[path]
 	return ok, nil
+}
+
+func (f *retentionFake) EnsureMeta(_ context.Context, path, originalName string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.metaErr[path] {
+		return false, errors.New("disk error")
+	}
+	if _, ok := f.metas[path]; ok {
+		return false, nil
+	}
+	f.metas[path] = originalName
+	return true, nil
 }
 
 func (f *retentionFake) FailDone(_ context.Context, id int64, reason service.FailReason) error {
@@ -586,5 +605,29 @@ func TestRetentionReconcileRefusesMassMissing(t *testing.T) {
 				t.Fatalf("Reconcile() = %d, %v, evicted %d; want %d", n, err, len(f.evicted), tt.missing)
 			}
 		})
+	}
+}
+
+func TestRetentionReconcileWritesMissingSidecars(t *testing.T) {
+	f := newRetentionFake(1000)
+	f.addDone(1, pathOf(1), 10, true)
+	f.addDone(2, pathOf(2), 10, false)
+	f.addDone(3, pathOf(3), 10, true)
+	f.addDone(4, pathOf(4), 10, true)
+	for i := range f.done {
+		f.done[i].OriginalFileName = fmt.Sprintf("name-%d.pdf", f.done[i].ID)
+	}
+	f.metas[pathOf(3)] = "kept.pdf"
+	f.metaErr[pathOf(4)] = true
+	r := newRetentionWith(t, service.RetentionConfig{
+		Store: f, Documents: f, ThresholdPercent: 90, MaxFileBytes: 1000, Batch: 2, ReconcileMaxMissingPercent: 100,
+	})
+	// A sidecar that cannot be written is not fatal.
+	if n, err := r.Reconcile(t.Context()); err != nil || n != 1 {
+		t.Fatalf("Reconcile() = %d, %v; want 1", n, err)
+	}
+	want := map[string]string{pathOf(1): "name-1.pdf", pathOf(3): "kept.pdf"}
+	if !reflect.DeepEqual(f.metas, want) {
+		t.Errorf("sidecars = %v, want %v", f.metas, want)
 	}
 }

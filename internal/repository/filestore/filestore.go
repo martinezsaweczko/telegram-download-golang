@@ -8,6 +8,13 @@
 // on the same mount, fsynced, checked for size and hash, then renamed into
 // place, so readers never see a partial file.
 //
+// Next to each stored file is its sidecar, <stored path>.meta.json, written
+// before the file is renamed into place and deleted with it: a small JSON
+// object with the file's original name from Telegram, for readers of the
+// mount (such as a newsstand that mounts it read-only) who cannot reach
+// MySQL. Stored paths have exactly one extension, so no stored file ends
+// in the sidecar suffix.
+//
 // The root must hold the marker file .telegram-download-golang-root: a
 // missing marker means the mount is missing, and the store refuses to
 // start rather than fill the directory under it. The marker carries a
@@ -22,6 +29,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -48,7 +56,22 @@ const (
 
 	dirMode  fs.FileMode = 0o750
 	fileMode fs.FileMode = 0o640
+
+	// MetaSuffix ends the name of a stored file's sidecar.
+	MetaSuffix = ".meta.json"
+	// metaVersion is the sidecar format's version.
+	metaVersion = 1
+	// maxMetaName bounds the original name in a sidecar, in runes.
+	maxMetaName = 1024
 )
+
+// fileMeta is the content of a sidecar. Its fields are a contract with
+// readers outside this service: add fields, never rename or remove one.
+type fileMeta struct {
+	Version int `json:"version"`
+	// OriginalFileName is the untrusted name from Telegram.
+	OriginalFileName string `json:"original_file_name"`
+}
 
 // markerText starts a marker created by -storage-init-root; a line
 // markerIDPrefix + the root ID follows.
@@ -391,8 +414,13 @@ func (s *Store) Save(ctx context.Context, spec service.FileSpec, fill service.Fi
 	if err := f.Close(); err != nil {
 		return service.StoredFile{}, fmt.Errorf("closing the temporary file: %w", err)
 	}
+	// The sidecar goes first, so a reader that sees the file sees its name.
+	if err := s.writeMeta(final, spec.OriginalName); err != nil {
+		return service.StoredFile{}, err
+	}
 	if err := s.root.Rename(tmp, final); err != nil {
-		return service.StoredFile{}, fmt.Errorf("renaming into place: %w", err)
+		err = fmt.Errorf("renaming into place: %w", err)
+		return service.StoredFile{}, errors.Join(err, s.removeMeta(final))
 	}
 	renamed = true
 	if err := s.syncDir(dir); err != nil {
@@ -412,7 +440,7 @@ func (s *Store) syncDir(name string) error {
 }
 
 // Delete implements service.FileStore. It only removes a regular file at a
-// path FinalPath can build.
+// path FinalPath can build, and its sidecar.
 func (s *Store) Delete(_ context.Context, path string) error {
 	if err := checkStoredPath(path); err != nil {
 		return err
@@ -420,11 +448,14 @@ func (s *Store) Delete(_ context.Context, path string) error {
 	fi, err := s.root.Lstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil
+		return s.removeMeta(path)
 	case err != nil:
 		return fmt.Errorf("checking a stored file: %w", err)
 	case !fi.Mode().IsRegular():
 		return fmt.Errorf("%w: not a regular file", ErrInvalidPath)
+	}
+	if err := s.removeMeta(path); err != nil {
+		return err
 	}
 	if err := s.root.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("deleting a stored file: %w", err)
@@ -439,6 +470,96 @@ func (s *Store) DeleteFinal(ctx context.Context, spec service.FileSpec) error {
 		return err
 	}
 	return s.Delete(ctx, final)
+}
+
+// EnsureMeta implements service.RetentionStore: it writes the sidecar of a
+// stored file that lacks one, as for files stored before sidecars existed,
+// and reports whether it wrote one.
+func (s *Store) EnsureMeta(_ context.Context, path, originalName string) (bool, error) {
+	if err := checkStoredPath(path); err != nil {
+		return false, err
+	}
+	_, err := s.root.Lstat(path + MetaSuffix)
+	switch {
+	case err == nil:
+		return false, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return false, fmt.Errorf("checking a sidecar: %w", err)
+	}
+	if err := s.writeMeta(path, originalName); err != nil {
+		return false, err
+	}
+	dir, _, _ := strings.Cut(path, "/")
+	if err := s.syncDir(dir); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// metaBytes encodes a sidecar. The name is untrusted: invalid UTF-8 is
+// replaced and the length bounded; JSON escapes the rest.
+func metaBytes(originalName string) ([]byte, error) {
+	name := strings.ToValidUTF8(originalName, "\uFFFD")
+	if r := []rune(name); len(r) > maxMetaName {
+		name = string(r[:maxMetaName])
+	}
+	b, err := json.Marshal(fileMeta{Version: metaVersion, OriginalFileName: name})
+	if err != nil {
+		return nil, fmt.Errorf("encoding a sidecar: %w", err)
+	}
+	return append(b, '\n'), nil
+}
+
+// writeMeta writes the sidecar of the stored file at final atomically:
+// a temporary file under .tmp/, fsynced, renamed into place. The caller
+// syncs the directory.
+func (s *Store) writeMeta(final, originalName string) error {
+	b, err := metaBytes(originalName)
+	if err != nil {
+		return err
+	}
+	tmp, err := tempName("")
+	if err != nil {
+		return err
+	}
+	f, err := s.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
+	if err != nil {
+		return fmt.Errorf("creating a temporary sidecar: %w", err)
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = s.root.Rename(tmp, final+MetaSuffix)
+	}
+	if err != nil {
+		if rmErr := s.root.Remove(tmp); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			err = errors.Join(err, rmErr)
+		}
+		return fmt.Errorf("writing a sidecar: %w", err)
+	}
+	return nil
+}
+
+// removeMeta removes the sidecar of a stored path, if any. Anything but a
+// regular file there was not written by this store and is refused.
+func (s *Store) removeMeta(path string) error {
+	name := path + MetaSuffix
+	fi, err := s.root.Lstat(name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("checking a sidecar: %w", err)
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("%w: the sidecar is not a regular file", ErrInvalidPath)
+	}
+	if err := s.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("deleting a sidecar: %w", err)
+	}
+	return nil
 }
 
 // Exists implements service.FileStore.

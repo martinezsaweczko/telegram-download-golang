@@ -196,7 +196,7 @@ func (s *DocumentStore) SumDoneBytes(ctx context.Context) (int64, error) {
 // first, without exclude. A NULL stored path is returned as "".
 func (s *DocumentStore) ListOldestDone(ctx context.Context, limit int, exclude int64) ([]service.StoredDocument, error) {
 	return s.listStored(ctx,
-		`SELECT id, stored_path, size_bytes FROM documents
+		`SELECT id, stored_path, size_bytes, original_file_name FROM documents
 		WHERE status = 'done' AND id <> ?
 		ORDER BY downloaded_at, id
 		LIMIT ?`,
@@ -207,7 +207,7 @@ func (s *DocumentStore) ListOldestDone(ctx context.Context, limit int, exclude i
 // afterID, in ID order.
 func (s *DocumentStore) ListDoneAfter(ctx context.Context, afterID int64, limit int) ([]service.StoredDocument, error) {
 	return s.listStored(ctx,
-		`SELECT id, stored_path, size_bytes FROM documents
+		`SELECT id, stored_path, size_bytes, original_file_name FROM documents
 		WHERE status = 'done' AND id > ?
 		ORDER BY id
 		LIMIT ?`,
@@ -225,13 +225,15 @@ func (s *DocumentStore) listStored(ctx context.Context, query string, args ...an
 		var (
 			d    service.StoredDocument
 			path sql.NullString
+			name sql.NullString
 		)
 		// stored_path is NULL only in a row the CHECK constraint should
 		// have refused; scan it safely and let retention mark it failed.
-		if err := rows.Scan(&d.ID, &path, &d.SizeBytes); err != nil {
+		if err := rows.Scan(&d.ID, &path, &d.SizeBytes, &name); err != nil {
 			return nil, fmt.Errorf("listing done documents: %w", err)
 		}
 		d.StoredPath = path.String
+		d.OriginalFileName = name.String
 		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {
