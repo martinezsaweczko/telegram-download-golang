@@ -7,7 +7,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/gotd/contrib v0.26.0
 	github.com/gotd/log v0.1.0
-	github.com/gotd/td v0.166.1
+	github.com/gotd/td v0.180.0
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/prometheus/client_golang v1.25.0
 	github.com/swaggo/http-swagger v1.3.4
